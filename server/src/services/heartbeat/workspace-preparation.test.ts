@@ -1385,6 +1385,38 @@ describe.skipIf(!support.supported && !externalDatabaseUrl)("heartbeat workspace
     });
   });
 
+  it.each(["isolated_attempt", "task_directory"] as const)("restarts a non-repository %s in the same folder after an empty root .git placeholder appears (#22555)", async kind => {
+    const { input, issue } = await fixture();
+    if (kind === "isolated_attempt") {
+      input.policy.useIsolatedTaskDirectory = true;
+      input.policy.effectiveExecutionWorkspaceMode = "isolated_workspace";
+      input.policy.requestedExecutionWorkspaceMode = "isolated_workspace";
+      input.task.freshWorkspace = { mode: "fresh_isolated_workspace", retryIntentId: input.run.id,
+        sourceRunId: input.run.id, retainedSourceIds: [] };
+    } else {
+      await db.update(issues).set({ projectId: null, projectWorkspaceId: null,
+        workspaceSelection: { version: 1, source: "explicit", selection: { kind: "task_directory" } },
+      }).where(eq(issues.id, issue.id));
+      input.task.issueRef = await readIssue(issue.id);
+      input.task.context = { issueId: issue.id };
+    }
+    const first = await prepareHeartbeatWorkspace(db, input);
+    const workspace = first.persistedExecutionWorkspace!;
+    await expect(access(join(workspace.cwd!, ".git"))).rejects.toThrow();
+    // The Codex sandbox mounts a tmpfs over <workspace>/.git and leaves the empty mount point behind.
+    await mkdir(join(workspace.cwd!, ".git"));
+    await writeFile(join(workspace.cwd!, "task-notes.txt"), "kept between runs\n");
+    await db.update(heartbeatRuns).set({ status: "succeeded", finishedAt: new Date() }).where(eq(heartbeatRuns.id, input.run.id));
+    await reuse(input, workspace);
+    input.task.freshWorkspace = null;
+    const next = await prepareHeartbeatWorkspace(db, input);
+    expect(next.persistedExecutionWorkspace!.id).toBe(workspace.id);
+    expect(next.executionWorkspace.cwd).toBe(workspace.cwd);
+    expect(await readFile(join(next.executionWorkspace.cwd, "task-notes.txt"), "utf8")).toBe("kept between runs\n");
+    expect(await readdir(join(next.executionWorkspace.cwd, ".git"))).toEqual([]);
+    expect((await readIssue(issue.id)).executionWorkspaceId).toBe(workspace.id);
+  });
+
   it("reuses a successful fresh task attempt for the next ordinary user turn", async () => {
     const { input, issue } = await fixture();
     input.policy.useIsolatedTaskDirectory = true;
