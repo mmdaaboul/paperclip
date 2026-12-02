@@ -1734,6 +1734,41 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
     const audit=await db.select().from(activityLog).where(and(eq(activityLog.entityId,f.issue.id),eq(activityLog.action,"issue.updated")));
     expect(audit.some(e=>(e.details as any)?.reviewCycleAllowance?.id===receipt.id)).toBe(true);
   }, 90000);
+  it("uses the same-run saved document revision as evidence and wakes the protected Reviewer exactly once", async () => {
+    const c=await nativeCandidate(), {f,runId}=c;
+    const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Synthetic release result",format:"markdown",latestBody:"# Synthetic release result\n\n4 + 5 = 9.\n"}).returning();
+    const [revision]=await db.insert(documentRevisions).values({companyId:f.company.id,documentId:document.id,revisionNumber:1,title:document.title,format:"markdown",body:document.latestBody,createdByRunId:runId,createdByAgentId:f.builder.id}).returning();
+    await db.update(documents).set({latestRevisionId:revision.id}).where(eq(documents.id,document.id));
+    await db.insert(issueDocuments).values({companyId:f.company.id,issueId:f.issue.id,documentId:document.id,key:"pilot-result"});
+    const {classifyNativeEvidence}=await import("../services/native-runtime/evidence-classifier.js");
+    const {arbitrateNativeStatus}=await import("../services/native-runtime/status-arbiter.js");
+    const contract={revision:"1",objective:"Save the synthetic result",criteria:[{id:"objective",requirement:"Save an exact document revision"}]};
+    const evidenceRef=`document:pilot-result#revision:${revision.id}`;
+    const report=(ref:string,artifact=true)=>({reportedWorkDisposition:"done",summary:"Saved the exact result",completionClaim:{contractRevision:"1",objectiveSatisfied:true,criteria:[{criterionId:"objective",status:"satisfied",evidenceRefs:[ref]}],remainingWork:[]},verification:[{status:"passed",commandOrCheck:"Checked saved result",...(artifact?{artifactRef:ref}:{})}]});
+    const classify=(ref:string,overrides:Record<string,unknown>={},artifact=true)=>db.transaction(tx=>classifyNativeEvidence({db:tx as unknown as Db,companyId:f.company.id,issueId:f.issue.id,runId,contract,result:report(ref,artifact),lockSources:true,...overrides}));
+    expect(await classify(evidenceRef)).toMatchObject({objectiveSatisfied:true,allCriteriaSatisfied:true,verificationPassed:true,acceptedEvidenceRefs:[evidenceRef]});
+    for(const [ref,binding] of [[`document:wrong-key#revision:${revision.id}`,{}],[`document:pilot-result#revision:${randomUUID()}`,{}],[evidenceRef,{runId:randomUUID()}],[evidenceRef,{issueId:randomUUID()}],[evidenceRef,{companyId:randomUUID()}]] as const) {
+      expect(await classify(ref,binding)).toMatchObject({objectiveSatisfied:false,acceptedEvidenceRefs:[]});
+    }
+    expect(await classify(evidenceRef,{},false)).toMatchObject({verificationPassed:false});
+    const [newer]=await db.insert(documentRevisions).values({companyId:f.company.id,documentId:document.id,revisionNumber:2,format:"markdown",body:"Changed",createdByRunId:runId,createdByAgentId:f.builder.id}).returning();
+    await db.update(documents).set({latestRevisionId:newer.id}).where(eq(documents.id,document.id));
+    expect(await classify(evidenceRef)).toMatchObject({objectiveSatisfied:false,acceptedEvidenceRefs:[]});
+    await db.update(documents).set({latestRevisionId:revision.id}).where(eq(documents.id,document.id));
+    const assessment=await classify(evidenceRef);
+    const decision=arbitrateNativeStatus({assessment,terminalState:"succeeded",workspaceFinalizeStatus:"succeeded",allowIncompleteContinuation:true,agentId:f.builder.id,priorIssueStatus:"in_progress"});
+    expect(decision).toMatchObject({statusAction:"done",reasonCode:"completion_contract_satisfied"});
+    expect(decision.effects.some(effect=>effect.kind==="enqueue_continuation")).toBe(false);
+    const envelope={result:report(evidenceRef),terminal:{runTerminalState:"succeeded",turnTerminalState:"completed"}};
+    await db.update(nativeRunResults).set({resultJson:envelope,canonicalSha256:c.nativeSha256(envelope)}).where(eq(nativeRunResults.id,c.resultId));
+    await db.update(workAssessments).set({assessmentJson:{...assessment}}).where(eq(workAssessments.id,c.assessmentId));
+    const first=await c.commitNativeStatusDecision({...c.input,decision});
+    expect(first.issue).toMatchObject({status:"in_review",assigneeAgentId:f.reviewer.id});
+    expect((await c.commitNativeStatusDecision({...c.input,decision})).replayed).toBe(true);
+    const wakes=await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId,f.company.id));
+    expect(wakes).toMatchObject([{agentId:f.reviewer.id}]);
+    expect((await f.ledger()).admissions).toHaveLength(1);
+  },30000);
   it("native status committer admits accepted Builder completion, durably wakes selected Reviewer once and replays without another cycle", async () => {
     const {f,runId,resultId,nativeSha256,resultJson,commitNativeStatusDecision,input}=await nativeCandidate();
     const first=await commitNativeStatusDecision(input);
