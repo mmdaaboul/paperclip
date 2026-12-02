@@ -4977,3 +4977,7 @@ with company/run identifiers to the process logger; it cannot append provider te
 to a completed run or borrow a successor run's recorder. Canonical native output
 export, source coverage, secret redaction and persistence-failure warnings retain
 their existing contracts.
+
+### Exact task-document evidence for a native Builder
+
+For a document produced by the current run, cite `document:<key>#revision:<uuid>` in the matching completion criterion’s `evidenceRefs` and as `artifactRef` for any passed verification based on that saved document. The server requires the immutable revision to be current, attached to this issue, and authored by the same native run and agent in this company. This proves which output was saved, not that its contents are correct. Configured independent review and final approval still apply. Use the corresponding receipt for checks based on other evidence.

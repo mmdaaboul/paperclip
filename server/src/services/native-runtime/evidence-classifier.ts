@@ -5,6 +5,10 @@ import {
   caseHandoffs,
   agents,
   heartbeatRunEvents,
+  heartbeatRuns,
+  documents,
+  documentRevisions,
+  issueDocuments,
   issueApprovals,
   issueAttachments,
   issueThreadInteractions,
@@ -21,7 +25,7 @@ export type NativeEvidenceOutcome = "accepted" | "missing" | "rejected" | "unver
 
 export interface NativeEvidenceRefAssessment {
   ref: string;
-  kind: "event" | "work_product" | "approval" | "interaction" | "attachment" | "case_handoff" | "unknown";
+  kind: "event" | "work_product" | "approval" | "interaction" | "document_revision" | "attachment" | "case_handoff" | "unknown";
   outcome: NativeEvidenceOutcome;
   reasonCode: string;
   durableRecordId: string | null;
@@ -117,6 +121,46 @@ async function classifyEvidenceRef(input: {
   ref: string;
   lockSources?: boolean;
 }): Promise<NativeEvidenceRefAssessment> {
+  // A document revision is a persisted output, not a model assertion. Bind
+  // evidence to the current revision of this issue's document and to the
+  // native run that actually published it on this issue. Review still owns
+  // the verdict on the document's content.
+  const documentRef = /^document:([a-z0-9][a-z0-9_-]{0,63})#revision:([0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/u.exec(input.ref);
+  if (documentRef) {
+    const [, key, revisionId] = documentRef;
+    const query = input.db.select({ id: documentRevisions.id })
+      .from(issueDocuments)
+      .innerJoin(documents, and(
+        eq(documents.id, issueDocuments.documentId),
+        eq(documents.companyId, input.companyId),
+        eq(documents.latestRevisionId, revisionId),
+      ))
+      .innerJoin(documentRevisions, and(
+        eq(documentRevisions.id, documents.latestRevisionId),
+        eq(documentRevisions.documentId, documents.id),
+        eq(documentRevisions.companyId, input.companyId),
+        eq(documentRevisions.createdByRunId, input.runId),
+      ))
+      .innerJoin(heartbeatRuns, and(
+        eq(heartbeatRuns.id, documentRevisions.createdByRunId),
+        eq(heartbeatRuns.nativeIssueId, input.issueId),
+        eq(heartbeatRuns.companyId, input.companyId),
+        eq(heartbeatRuns.runtimeMode, "native"),
+        eq(heartbeatRuns.agentId, documentRevisions.createdByAgentId),
+      ))
+      .where(and(
+        eq(issueDocuments.companyId, input.companyId),
+        eq(issueDocuments.issueId, input.issueId),
+        eq(issueDocuments.key, key),
+      )).limit(1);
+    const [row] = await (input.lockSources
+      ? query.for("share", { of: [issueDocuments, documents, documentRevisions, heartbeatRuns], noWait: true })
+      : query);
+    return { ref: input.ref, kind: "document_revision", outcome: row ? "accepted" : "missing",
+      reasonCode: row ? "same_run_current_document_revision_persisted" : "same_run_current_document_revision_missing",
+      durableRecordId: row?.id ?? null };
+  }
+
   const handoffId = uuidRef(input.ref, ["case-handoff"]);
   if (handoffId) {
     const query = input.db.select({ id: caseHandoffs.id, state: caseHandoffs.state }).from(caseHandoffs).where(and(
