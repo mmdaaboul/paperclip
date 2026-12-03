@@ -44,6 +44,28 @@ function arbitrate(
 }
 
 describe("native status authority", () => {
+  it("stops a refused Builder-to-Reviewer handoff with a board blocker and no wake effect", () => {
+    const refused = assessment({ allCriteriaSatisfied: false, objectiveSatisfied: false,
+      unverifiableEvidence: [{ ref: "deliverable:marker", reasonCode: "unsupported_evidence_reference" }] });
+    const blocked = arbitrate({ assessment: refused, reviewHandoffPending: true, allowIncompleteContinuation: true });
+    expect(blocked).toMatchObject({ statusAction: "blocked", reasonCode: "review_handoff_evidence_rejected",
+      unblockDescriptor: { owner: "board" } });
+    expect(blocked.effects).toEqual([
+      { kind: "bind_blocker", owner: "board", action: blocked.unblockDescriptor!.action },
+      { kind: "release_checkout" },
+    ]);
+    expect(blocked.unblockDescriptor!.action).toContain("evidence deliverable:marker: unsupported_evidence_reference");
+    // The deliverable-publication refusal supplies its own server-owned reason.
+    expect(arbitrate({ assessment: assessment({ hasBlockingRemainingWork: true }), reviewHandoffPending: true,
+      reviewHandoffRejection: "Completion cites no registered attachment on this task." }).unblockDescriptor!.action)
+      .toContain("Reasons: Completion cites no registered attachment on this task.");
+    // Complete evidence still hands off; other dispositions and tasks keep their paths.
+    expect(arbitrate({ reviewHandoffPending: true })).toMatchObject({ statusAction: "done" });
+    expect(arbitrate({ assessment: refused })).toMatchObject({ reasonCode: "completion_evidence_incomplete" });
+    expect(arbitrate({ assessment: { ...refused, reportedDisposition: "yielded",
+      continuation: { kind: "same_agent", summary: "Continue", idempotencyKey: "next" } }, reviewHandoffPending: true }))
+      .toMatchObject({ reasonCode: "live_continuation_registered" });
+  });
   it("cannot complete an explicitly required quality review from claims or file evidence", () => {
     expect(arbitrate({ completionClaimPolicyAccepted: true, requiredQualityReviewSatisfied: false }))
       .toMatchObject({ toStatus: "in_progress", reasonCode: "required_quality_review_incomplete" });

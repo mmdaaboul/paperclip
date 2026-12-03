@@ -6,6 +6,19 @@ import { applyIssueExecutionPolicyTransition, normalizeIssueExecutionPolicy, par
 import { readReviewBudgetPreviewContext } from "../review-cycle-budget-store.js";
 import type { NativeStatusDecision } from "./status-arbiter.js";
 
+/** True when a `done` report from this agent would be the Builder candidate
+ * that hands the task to its configured Reviewer (see startsCandidate below).
+ * Callers exclude Reviewer runs by their review context.
+ */
+export function nativeReviewHandoffCandidate(issue: {
+  executionPolicy: unknown; executionState: unknown; assigneeAgentId: string | null;
+  assigneeUserId?: string | null; conversationAgentId?: string | null;
+}, agentId: string) {
+  const status = parseIssueExecutionState(issue.executionState)?.status;
+  return normalizeIssueExecutionPolicy(issue.executionPolicy)?.totalReviewCycles === 5 && !issue.conversationAgentId &&
+    issue.assigneeAgentId === agentId && !issue.assigneeUserId && status !== "pending" && status !== "completed";
+}
+
 /** Read-only admission plan. Native coordinator/result acceptance remains the
  * execution authority; an execution-stage Reviewer finish is not a verdict.
  * Caller must recompute the same transition under task->ledger locks.
