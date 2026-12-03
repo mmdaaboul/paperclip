@@ -9,6 +9,7 @@ import { classifyNativeEvidence } from "./evidence-classifier.js";
 import { hasPendingNativeChildCompletion } from "./native-child-completion-delivery.js";
 import { resolveNativeReconciliationStatus, type NativeReconciliationFacts } from "./native-reconciliation-status.js";
 import { pendingNativeGovernance, resolveNativeFinalizerStatus } from "./native-run-finalizer.js";
+import { nativeReviewHandoffCandidate } from "./native-review-cycle-budget.js";
 import { NATIVE_STATUS_ARBITER_POLICY_VERSION, supersedeStaleOwnerCompletion, type NativeAuthoritativeIssueStatus, type NativeStatusDecision } from "./status-arbiter.js";
 import { commitNativeStatusDecision, NativeStatusRaceError } from "./status-decision-committer.js";
 import { recordNativeWorkAssessment } from "./work-assessments.js";
@@ -223,6 +224,7 @@ export async function reassessNativeStatusFromSource(
           governanceGate,
           completionClaimPolicyAccepted: contractRow.risk === "low" && contractRow.completionAuthority === "agent_claim_policy",
           hasUnresolvedIssueBlockers,
+          reviewHandoffPending: nativeReviewHandoffCandidate(currentIssue, row.agentId),
           reviewOwnerUserId: currentIssue.responsibleUserId ?? currentIssue.createdByUserId,
           priorIssueStatus: row.issueStatus as NativeAuthoritativeIssueStatus, agentId: row.agentId,
         })

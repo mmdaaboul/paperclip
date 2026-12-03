@@ -20,6 +20,7 @@ import { conversationTurnPresentsAnswer, pendingNativeGovernance } from "./nativ
 import { notifyChatRunMilestones } from "../chat-run-milestone-notifications.js";
 import { onboardingFirstTaskCompletionAllowed } from "../onboarding-first-task-admission.js";
 import { nativeStageReviewOutcome } from "./native-stage-review.js";
+import { nativeReviewHandoffCandidate } from "./native-review-cycle-budget.js";
 import { notifyExecutionRunWork } from "../execution-control-notifications.js";
 import { reconcileMuseNativeTerminalRun } from "./muse-terminal-reconciliation.js";
 import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
@@ -1570,6 +1571,8 @@ export async function finalizeNativeRun(input: {
       providerOverloaded: providerFailure?.errorCode === "native_provider_overloaded" && ownsProviderFailureDecision,
       providerFailureSuperseded: providerFailure?.errorCode === "native_provider_overloaded" && !ownsProviderFailureDecision,
       failureRetryCount: executionFailureRetryCount(run),
+      reviewHandoffPending: !reviewContext && !stageReviewOutcome &&
+        nativeReviewHandoffCandidate(authoritativeIssue, run.agentId),
       ...(stageReviewOutcome ? {nativeReviewOutcome:stageReviewOutcome} : reviewContext ? { nativeReviewOutcome: nativeReview
         ? nativeReview.interaction.status === "pending" ? "pending" as const : "resolved" as const
         : "stale" as const } : {}),
@@ -1626,7 +1629,7 @@ export async function finalizeNativeRun(input: {
           runId: run.id, objective, semanticToolReceipts: run.resultJson?.semanticToolReceipts }, result);
       } catch (error) {
         if (!(error instanceof NativeDeliverableEvidenceError)) throw error;
-        const incomplete = resolveNativeFinalizerStatus({ ...statusInput,
+        const incomplete = resolveNativeFinalizerStatus({ ...statusInput, reviewHandoffRejection: error.message,
           assessment: { ...assessment, hasBlockingRemainingWork: true, continuation: null } });
         proposedDecision = { ...incomplete, effects: incomplete.effects.map(effect =>
           effect.kind === "enqueue_continuation" ? { ...effect, summary: error.message }

@@ -187,6 +187,50 @@ async function nativeCandidate(existing?: Awaited<ReturnType<typeof seed>>, agen
     return {f,runId,contractId,resultId,assessmentId,nativeSha256,resultJson,commitNativeStatusDecision,input};
 }
 
+// A native Builder run that saved a task document and reported done, driven
+// through the real finalizer. `ref` is what the structured report cites; the
+// exact revision always appears in the prose summary (the CAR-69 shape).
+type BuilderBase=Awaited<ReturnType<typeof seed>>&{execution?:Awaited<ReturnType<typeof draftFixture>>["execution"]};
+async function finalizerBuilderCandidate(ref:(revisionId:string)=>string, existing?:BuilderBase, admittedRunId?:string) {
+  const f:BuilderBase=existing ?? await seed(), runId=admittedRunId ?? randomUUID(), contractId=randomUUID(), resultId=randomUUID();
+  const { nativeSha256 }=await import("../services/native-runtime/canonical.js");
+  const prior=await f.read(), contractRevision=String(prior.statusVersion+1);
+  const contractJson={revision:contractRevision,objective:"Save the synthetic marker",criteria:[{id:"objective",requirement:"Save the marker as a task document"}]};
+  const contractSha=nativeSha256(contractJson);
+  await db.insert(completionContracts).values({id:contractId,companyId:f.company.id,issueId:f.issue.id,revision:prior.statusVersion+1,schemaVersion:"paperclip.completion-contract.v1",policyVersion:"phase6-v13",risk:"standard",completionAuthority:"server_arbiter",incompleteCriteriaPolicy:"preserve_non_terminal",contractJson,canonicalSha256:contractSha,createdByActorType:"system",createdByActorId:"handoff-rejection-fixture"});
+  const settled={runtimeMode:"native",nativeIssueId:f.issue.id,status:"succeeded",startedAt:new Date(),finishedAt:new Date(),completionContractId:contractId,completionContractSha256:contractSha};
+  // An admitted (queued) correction run is settled in place: provider execution is the only stubbed seam.
+  if(admittedRunId) await db.update(heartbeatRuns).set(settled).where(eq(heartbeatRuns.id,admittedRunId));
+  else await db.insert(heartbeatRuns).values({id:runId,companyId:f.company.id,agentId:f.builder.id,issueId:f.issue.id,scopeKind:"issue",responsibleUserId:f.userId,contextSnapshot:{issueId:f.issue.id},...settled});
+  const key=`marker-${randomUUID().slice(0,8)}`;
+  const [document]=await db.insert(documents).values({companyId:f.company.id,title:"Synthetic marker",format:"markdown",latestBody:"marker\n"}).returning();
+  const [revision]=await db.insert(documentRevisions).values({companyId:f.company.id,documentId:document.id,revisionNumber:1,title:document.title,format:"markdown",body:document.latestBody,createdByRunId:runId,createdByAgentId:f.builder.id}).returning();
+  await db.update(documents).set({latestRevisionId:revision.id}).where(eq(documents.id,document.id));
+  await db.insert(issueDocuments).values({companyId:f.company.id,issueId:f.issue.id,documentId:document.id,key});
+  if(f.execution) {
+    const execution=structuredClone(f.execution); execution.binding.runId=runId;
+    await db.update(heartbeatRuns).set({runnerProfileJson:{nativeExecutionInput:execution}}).where(eq(heartbeatRuns.id,runId));
+  }
+  await db.update(heartbeatRuns).set({resultJson:{semanticToolReceipts:{write:{operationId:"write_document",result:{disposition:"applied",document:{id:document.id,latestRevisionId:revision.id}}}}}}).where(eq(heartbeatRuns.id,runId));
+  const documentRef=`document:${key}#revision:${revision.id}`, cited=ref(documentRef);
+  const resultJson={result:{reportedWorkDisposition:"done",summary:`Saved the marker as ${documentRef}.`,attentionRequests:[],
+    completionClaim:{contractRevision,objectiveSatisfied:true,criteria:[{criterionId:"objective",status:"satisfied",evidenceRefs:[cited]}],remainingWork:[]},
+    verification:[{status:"passed",commandOrCheck:"Read back the saved marker",artifactRef:cited}]},
+    terminal:{runTerminalState:"succeeded",turnTerminalState:"completed"}};
+  await db.insert(nativeRunResults).values({id:resultId,companyId:f.company.id,issueId:f.issue.id,runId,completionContractId:contractId,serverFingerprint:nativeSha256(resultJson),schemaStatus:"accepted",resultJson,canonicalSha256:nativeSha256(resultJson)});
+  await db.insert(nativeRunFinalizations).values({runId,companyId:f.company.id,issueId:f.issue.id,phase:"assessing",resultId});
+  await db.update(issues).set({executionRunId:runId,checkoutRunId:runId}).where(eq(issues.id,f.issue.id));
+  const { finalizeNativeRun }=await import("../services/native-runtime/native-run-finalizer.js");
+  const { heartbeatService }=await import("../services/heartbeat.js");
+  const finalize=()=>finalizeNativeRun({db,runId,workspaceFinalizeStatus:"succeeded",projectRunStatus:true,skipExternalConversationSettlement:true,skipExternalAgentSettlement:true});
+  // Real durable outbox delivery through queue admission: the only path that
+  // turns a committed wake into a heartbeat run.
+  const deliver=()=>heartbeatService(db).dispatchPendingNativeStatusWakeups({companyId:f.company.id});
+  const wakes=()=>db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId,f.company.id)).orderBy(agentWakeupRequests.requestedAt);
+  const runs=()=>db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId,f.company.id)).orderBy(heartbeatRuns.createdAt);
+  return {f,runId,contractId,resultId,documentRef,cited,finalize,deliver,wakes,runs};
+}
+
 async function stageFixture(existing?: Awaited<ReturnType<typeof seed>>) {
   const base=await draftFixture(existing),candidate=await nativeCandidate(base),execution=structuredClone(base.execution);
   execution.binding.runId=candidate.runId;
@@ -1769,6 +1813,137 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
     expect(wakes).toMatchObject([{agentId:f.reviewer.id}]);
     expect((await f.ledger()).admissions).toHaveLength(1);
   },30000);
+  describe("Builder-to-Reviewer handoff through real finalization and queue admission", () => {
+    // Queue admission inserts heartbeat runs; only in-process provider start is closed.
+    // Wake rows (any status, including coalesced/skipped) and run rows are counted separately.
+    async function withoutRunStart<T>(work: () => Promise<T>) {
+      const admission=await import("../services/heartbeat/run-admission.js");
+      admission.closeProcessRunAdmission();
+      try { return await work(); } finally { admission.resetProcessRunAdmissionForTests(); }
+    }
+    const replayAll=async(c:Awaited<ReturnType<typeof finalizerBuilderCandidate>>)=>{
+      const {reconcileNativeFinalizations}=await import("../services/native-runtime/native-finalization-reconciler.js");
+      // Finalization replay, reconciler/reassessment sweep, and duplicate outbox delivery.
+      for(const step of [c.finalize,()=>reconcileNativeFinalizations(db,[c.runId]),c.deliver,c.deliver,c.finalize,c.deliver]) await step();
+    };
+    async function reviewBase() {
+      const base=await draftFixture();
+      await db.update(heartbeatRuns).set({status:"succeeded",finishedAt:new Date()}).where(eq(heartbeatRuns.id,base.runId));
+      return base;
+    }
+    const added=<T extends {id:string}>(before:T[],after:T[])=>after.filter(row=>!before.some(prior=>prior.id===row.id));
+    async function approveOrReturn(c:Awaited<ReturnType<typeof finalizerBuilderCandidate>>, reviewerRun:typeof heartbeatRuns.$inferSelect, outcome:"approved"|"changes_requested") {
+      // Stubbed startup seam: the real claim and native conversion mark the
+      // admitted Reviewer run running, native and owning execution.
+      await db.update(heartbeatRuns).set({status:"running",startedAt:new Date(),runtimeMode:"native",nativeIssueId:c.f.issue.id}).where(eq(heartbeatRuns.id,reviewerRun.id));
+      await db.update(issues).set({executionRunId:reviewerRun.id}).where(eq(issues.id,c.f.issue.id));
+      const {getNativeStageReviewAssignment}=await import("../services/native-runtime/native-stage-review.js");
+      const {decideNativeStageReview}=await import("../services/native-runtime/native-stage-review-decision.js");
+      const input={companyId:c.f.company.id,issueId:c.f.issue.id,agentId:c.f.reviewer.id,runId:reviewerRun.id,contextSnapshot:reviewerRun.contextSnapshot as Record<string,unknown>};
+      const assignment=(await getNativeStageReviewAssignment(db,input))!;
+      expect(assignment).not.toBeNull();
+      await decideNativeStageReview(db,{...input,request:{id:randomUUID(),stageId:assignment.stage.id,admissionId:assignment.admission.id,
+        sourceDecisionId:assignment.sourceDecision.id,expectedStatusVersion:assignment.issue.statusVersion,outcome,body:"Independent review finding"}});
+    }
+
+    it("CAR-69 shape: unaccepted handoff evidence records a board blocker and starts no Builder or Reviewer, across replay and duplicate delivery", () => withoutRunStart(async () => {
+      const c=await finalizerBuilderCandidate(()=>"deliverable:car69-marker",await reviewBase());
+      const wakesBefore=await c.wakes(), runsBefore=await c.runs();
+      const [resultBefore]=await db.select().from(nativeRunResults).where(eq(nativeRunResults.id,c.resultId));
+      const committed=await c.finalize();
+      expect(committed).toMatchObject({phase:"committed"});
+      const [decision]=await db.select().from(statusDecisions).where(eq(statusDecisions.id,committed.decisionId!));
+      expect(decision).toMatchObject({reasonCode:"review_handoff_evidence_rejected",toStatus:"blocked"});
+      const blocked=await c.f.read();
+      expect(blocked).toMatchObject({status:"blocked",assigneeAgentId:c.f.builder.id,executionState:null,executionRunId:null,checkoutRunId:null,
+        lastStatusDecisionId:decision.id,unblockDescriptor:{owner:"board"}});
+      const action=(blocked.unblockDescriptor as {action:string}).action;
+      expect(action).toContain("Reviewer handoff refused");
+      expect(action).toContain("evidence deliverable:car69-marker: unsupported_evidence_reference");
+      expect(action).toContain("criterion objective: criterion_evidence_unverifiable");
+      const effects=await db.select().from(statusDecisionEffects).where(eq(statusDecisionEffects.decisionId,decision.id));
+      expect(effects.map(effect=>effect.effectKind)).toEqual(expect.arrayContaining(["bind_blocker","release_checkout"]));
+      expect(effects.filter(effect=>effect.targetType==="agent_wakeup_request")).toEqual([]);
+
+      await replayAll(c);
+      expect(added(wakesBefore,await c.wakes())).toEqual([]);
+      expect(added(runsBefore,await c.runs())).toEqual([]);
+      expect(await c.f.read()).toMatchObject({status:"blocked",statusVersion:blocked.statusVersion,lastStatusDecisionId:decision.id,unblockDescriptor:{owner:"board",action}});
+      expect(await db.select().from(issueRecoveryActions).where(eq(issueRecoveryActions.sourceIssueId,c.f.issue.id))).toEqual([]);
+      expect((await c.f.ledger())?.admissions ?? []).toHaveLength(0);
+      // Original artifact, result and run are preserved unchanged.
+      const [resultAfter]=await db.select().from(nativeRunResults).where(eq(nativeRunResults.id,c.resultId));
+      expect(resultAfter.canonicalSha256).toBe(resultBefore.canonicalSha256);
+      const revisionId=c.documentRef.split("#revision:")[1];
+      expect((await db.select().from(documentRevisions).where(eq(documentRevisions.id,revisionId)))[0]).toMatchObject({createdByRunId:c.runId});
+      expect((await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,c.runId)))[0]).toMatchObject({status:"succeeded"});
+    }),60000);
+
+    it("valid same-run document evidence dispatches exactly one independent Reviewer run, and Reviewer approval still waits for the human", () => withoutRunStart(async () => {
+      const c=await finalizerBuilderCandidate(ref=>ref,await reviewBase());
+      const wakesBefore=await c.wakes(), runsBefore=await c.runs();
+      expect(await c.finalize()).toMatchObject({phase:"committed"});
+      expect(await c.f.read()).toMatchObject({status:"in_review",assigneeAgentId:c.f.reviewer.id,executionState:{status:"pending",currentStageType:"review"}});
+      await replayAll(c);
+      const wakes=added(wakesBefore,await c.wakes()), runs=added(runsBefore,await c.runs());
+      expect(wakes.filter(wake=>wake.requestedByActorId==="native-status-committer")).toMatchObject([{agentId:c.f.reviewer.id,reason:"execution_review_requested"}]);
+      expect(wakes.filter(wake=>wake.agentId===c.f.builder.id)).toEqual([]);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({agentId:c.f.reviewer.id,status:"queued"});
+      expect((await c.f.ledger()).admissions).toHaveLength(1);
+
+      const wakesBeforeVerdict=await c.wakes();
+      await approveOrReturn(c,runs[0],"approved");
+      const approved=await c.f.read();
+      expect(approved).toMatchObject({status:"in_review",assigneeAgentId:null,assigneeUserId:c.f.userId,executionState:{currentStageType:"approval"}});
+      expect(approved.status).not.toBe("done");
+      await c.deliver();
+      expect(added(wakesBeforeVerdict,await c.wakes()).filter(wake=>wake.agentId===c.f.builder.id)).toEqual([]);
+      expect(added(runsBefore,await c.runs())).toHaveLength(1);
+    }),60000);
+
+    it("a Reviewer-requested correction still returns exactly one Builder run, whose valid resubmission hands off once more", () => withoutRunStart(async () => {
+      const c=await finalizerBuilderCandidate(ref=>ref,await reviewBase());
+      const runsBefore=await c.runs();
+      await c.finalize(); await c.deliver();
+      const [reviewerRun]=added(runsBefore,await c.runs());
+      await approveOrReturn(c,reviewerRun,"changes_requested");
+      expect(await c.f.read()).toMatchObject({status:"in_progress",assigneeAgentId:c.f.builder.id});
+      // Reviewer turn ends; its execution lock is released by settlement.
+      await db.update(heartbeatRuns).set({status:"succeeded",finishedAt:new Date()}).where(eq(heartbeatRuns.id,reviewerRun.id));
+      await db.update(issues).set({executionRunId:null,checkoutRunId:null}).where(eq(issues.id,c.f.issue.id));
+      const runsBeforeReturn=await c.runs();
+      await c.deliver(); await c.deliver();
+      const returned=added(runsBeforeReturn,await c.runs());
+      expect(returned).toHaveLength(1);
+      expect(returned[0]).toMatchObject({agentId:c.f.builder.id,status:"queued"});
+
+      const resubmission=await finalizerBuilderCandidate(ref=>ref,c.f,returned[0].id);
+      const runsBeforeResubmission=await c.runs();
+      expect(await resubmission.finalize()).toMatchObject({phase:"committed"});
+      await replayAll(resubmission);
+      const second=added(runsBeforeResubmission,await c.runs());
+      expect(second).toHaveLength(1);
+      expect(second[0]).toMatchObject({agentId:c.f.reviewer.id,status:"queued"});
+      expect(await c.f.read()).toMatchObject({status:"in_review",assigneeAgentId:c.f.reviewer.id});
+      expect((await c.f.ledger()).admissions).toHaveLength(2);
+    }),60000);
+
+    it("without a configured review handoff, incomplete evidence keeps its single existing Builder follow-up", () => withoutRunStart(async () => {
+      const f=await seed();
+      await db.update(issues).set({executionPolicy:null}).where(eq(issues.id,f.issue.id));
+      const c=await finalizerBuilderCandidate(()=>"deliverable:car69-marker",f);
+      const wakesBefore=await c.wakes(), runsBefore=await c.runs();
+      const committed=await c.finalize();
+      const [decision]=await db.select().from(statusDecisions).where(eq(statusDecisions.id,committed.decisionId!));
+      expect(decision.reasonCode).toBe("completion_evidence_incomplete");
+      await c.deliver(); await c.deliver();
+      expect(added(wakesBefore,await c.wakes()).filter(wake=>wake.requestedByActorId==="native-status-committer"))
+        .toMatchObject([{agentId:f.builder.id,reason:"issue_status_changed",payload:{continuationIdempotencyKey:"native-completion-incomplete"}}]);
+      expect(added(runsBefore,await c.runs())).toMatchObject([{agentId:f.builder.id,retryOfRunId:c.runId}]);
+      expect(await f.read()).toMatchObject({status:"in_progress"});
+    }),60000);
+  });
   it("native status committer admits accepted Builder completion, durably wakes selected Reviewer once and replays without another cycle", async () => {
     const {f,runId,resultId,nativeSha256,resultJson,commitNativeStatusDecision,input}=await nativeCandidate();
     const first=await commitNativeStatusDecision(input);

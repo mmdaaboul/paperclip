@@ -119,6 +119,26 @@ export function supersedeStaleOwnerCompletion(
   };
 }
 
+function rejectedReviewHandoffAction(assessment: NativeEvidenceAssessment, rejection?: string) {
+  const reasons = rejection ? [rejection] : [
+    ...(assessment.contractRevisionMatches === false ? ["completion claim does not match the current contract revision"] : []),
+    ...(assessment.criterionAssessments ?? []).filter(entry => entry.outcome !== "accepted")
+      .map(entry => `criterion ${entry.criterionId}: ${entry.reasonCode}`),
+    ...(assessment.verificationAssessments ?? []).filter(entry => entry.outcome !== "accepted")
+      .map(entry => `verification "${entry.commandOrCheck}": ${entry.reasonCode}`),
+    ...[...(assessment.rejectedEvidence ?? []), ...(assessment.unverifiableEvidence ?? [])]
+      .map(entry => `evidence ${entry.ref}: ${entry.reasonCode}`),
+    ...((assessment.verificationAssessments ?? []).length === 0 ? ["no passed verification was reported"] : []),
+    ...(assessment.hasBlockingRemainingWork ? ["remaining work blocks completion"] : []),
+  ];
+  return [
+    "Reviewer handoff refused: the Builder reported done, but the server did not accept its completion evidence.",
+    `Reasons: ${reasons.length ? reasons.join("; ") : "completion evidence incomplete"}.`,
+    "No Builder or Reviewer run was started. The saved result and history are unchanged.",
+    "To continue, correct the cited evidence (a saved task document is cited as document:<key>#revision:<uuid>) and resubmit, or reassign the task.",
+  ].join(" ").slice(0, 2_000);
+}
+
 /** Pure authority boundary: model prose is evidence, never a status command. */
 export function arbitrateNativeStatus(input: {
   assessment: NativeEvidenceAssessment;
@@ -165,6 +185,10 @@ export function arbitrateNativeStatus(input: {
   providerOverloaded?: boolean;
   providerFailureSuperseded?: boolean;
   failureRetryCount?: number;
+  /** A `done` from this run is the Builder candidate for the configured Reviewer. */
+  reviewHandoffPending?: boolean;
+  /** Server-owned reason the handoff evidence was refused, when not from the assessment. */
+  reviewHandoffRejection?: string;
   agentId: string;
   priorIssueStatus: NativeAuthoritativeIssueStatus;
 }): NativeStatusDecision {
@@ -682,6 +706,21 @@ export function arbitrateNativeStatus(input: {
           agentId: input.agentId,
         },
       ],
+    };
+  }
+  // A Builder's done report is its handoff to the configured Reviewer. When the
+  // server refuses that handoff's evidence, stop with the reason for the board.
+  // Restarting the Builder would repeat finished work without a Reviewer, and
+  // no Reviewer may receive an unproven candidate.
+  if (input.reviewHandoffPending && input.assessment.reportedDisposition === "done") {
+    const action = rejectedReviewHandoffAction(input.assessment, input.reviewHandoffRejection);
+    return {
+      policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
+      statusAction: "blocked",
+      toStatus: "blocked",
+      reasonCode: "review_handoff_evidence_rejected",
+      unblockDescriptor: { owner: "board", action },
+      effects: [{ kind: "bind_blocker", owner: "board", action }, { kind: "release_checkout" }],
     };
   }
   // A current response that admits blocking work must use the server's bounded
