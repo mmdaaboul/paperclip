@@ -207,6 +207,11 @@ describe("canonical instruction tools through native authority", () => {
       const [run] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, runId));
       const receipt = (run!.resultJson as any).semanticToolReceipts[`instruction:${request.callId}`].result;
       expect(receipt).toMatchObject({ changed: true, content, resourceLinks: [{ kind: "agent", id: targetAgentId, name: "Target" }] });
+      // Revision metadata never echoes the saved bytes or the tool's own inputs:
+      // Paperclip Runner refuses a settled result whose identity values it must shorten.
+      expect(Object.keys(receipt.revision).sort()).toEqual(["actorAgentId", "actorUserId", "agentId", "baseRevisionId", "byteLength",
+        "companyId", "contentHash", "createdAt", "entryFile", "id", "parentRevisionId", "responsibleUserId", "restoredFromRevisionId",
+        "source", "sourceRunId"]);
       authority = new PaperclipRunnerToolAuthority(db, { companyId, agentId, issueId, runId });
       expect(await authority.recover(request)).toEqual({ result: receipt });
       expect(await authority.recover({ ...request, callId: randomUUID() })).toBeNull();

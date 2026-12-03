@@ -1294,6 +1294,21 @@ export function heartbeatService(
 
   const heartbeatQueue = createHeartbeatQueue(db, {
     canStartNewExternalBotWork: async agent => {
+      if (agent.adapterType === "paperclip_runner" && agent.adapterConfig.provider === "openai_dot") {
+        // Retire assignments whose run already ended before the claim's
+        // external-overlap check reads them. The cleanup commits in its own
+        // transaction before the claim takes issue, wake or run locks, and it
+        // fences only the current binding's terminal-run assignments. Live or
+        // unresolved work still blocks the claim. Runtime selection keeps the
+        // full Dot readiness checks, so this gate still admits the run.
+        const bindingId = readNonEmptyString(agent.adapterConfig.dotBindingId);
+        if (bindingId) {
+          await dotRunnerBroker(db).reconcileTerminalAssignments(agent.companyId, agent.id, bindingId).catch(err => {
+            logger.warn({ err, agentId: agent.id, bindingId }, "Dot terminal assignment cleanup failed before claim; the overlap check still applies");
+          });
+        }
+        return true;
+      }
       if (agent.adapterType !== "paperclip_runner" || agent.adapterConfig.provider !== "grok_bot") return true;
       const aiConnection = aiRuntimeConnectionBindingSchema.safeParse(agent.runtimeConfig?.aiConnection);
       if (aiConnection.success && aiConnection.data.mode === "router") return true;

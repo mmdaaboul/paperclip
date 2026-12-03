@@ -10,8 +10,9 @@ import { issueService } from "../services/issues.js";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import { execFileSync } from "node:child_process";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import fsPromises, { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { and, eq, inArray, sql } from "drizzle-orm";
@@ -19,7 +20,7 @@ import express, { type Request } from "express";
 import request from "supertest";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { budgetPolicies, costEvents, grokBotRoutines, grokBotDispatches, agents, authUsers, companies, companyMemberships, createDb, dotAgentBindings, dotMailboxItems, dotRunnerAssignments, dotRunnerOperations,
-  heartbeatRuns, mcpOauthGrants, issueAttachments, activityLog, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
+  heartbeatRuns, mcpOauthGrants, issueAttachments, activityLog, principalPermissionGrants, agentWakeupRequests, issueComments, issueRecoveryActions, issues, nativeRunResults, nativeRunFinalizations, completionContracts, mcpEventDeliveries, mcpEventSubscriptions, workspaceOperations, workAssessments, statusDecisions, issueThreadInteractions } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPublicMcpOAuth, DEVICE_GRANT } from "../services/public-mcp/oauth.js";
 import { createPublicMcpExecutor } from "../services/public-mcp/capabilities.js";
@@ -41,6 +42,7 @@ import { setupRunnerPrpWebSocketServer } from "../realtime/runner-prp-ws.js";
 import { finalizeNativeRun } from "../services/native-runtime/native-run-finalizer.js";
 import { resolveHeartbeatNativeRuntimeMode, resolveNativeRuntimeMode } from "../services/native-runtime/runtime-mode.js";
 import { heartbeatService } from "../services/heartbeat.js";
+import { resolveManagedInstructionsRoot } from "../services/agent-instructions.js";
 import { consumeDotHistoryReceipt, publishActiveDotComment } from "../services/dot-assignment-follow-up.js";
 import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
@@ -1497,6 +1499,169 @@ describe("durable Dot Runner integration", () => {
       } finally { if (provider === "openai_dot") await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop(); server.closeAllConnections(); await new Promise<void>(done => server.close(() => done())); }
     } finally { await remote?.close(); }
   }, 360000);
+
+  // CAR-71: a Dot saved another agent's instructions (9,748 bytes), the
+  // server committed the write, then paperclip-runnerd exited with code 1
+  // before it settled the operation. These cases drive that exact Dot ->
+  // Runner -> instruction-tool path against a staging target agent.
+  async function dotInstructionRun() {
+    const home = await mkdtemp(join(tmpdir(), "paperclip-dot-instructions-home-"));
+    vi.stubEnv("PAPERCLIP_HOME", home);
+    const f = await fixture();
+    const targetAgentId = randomUUID();
+    const targetRoot = resolveManagedInstructionsRoot({ id: targetAgentId, companyId: f.company.id, name: "Staging Chief", adapterConfig: {} });
+    await db.insert(agents).values({ id: targetAgentId, companyId: f.company.id, name: "Staging Chief",
+      adapterConfig: { instructionsBundleMode: "managed", instructionsRootPath: targetRoot, instructionsEntryFile: "AGENTS.md" } });
+    await db.insert(companyMemberships).values({ companyId: f.company.id, principalType: "agent", principalId: f.agent.id, membershipRole: "member" });
+    await db.insert(principalPermissionGrants).values([
+      { companyId: f.company.id, principalType: "user", principalId: f.userId, permissionKey: "agents:configure", scope: { agentIds: [targetAgentId] } },
+      { companyId: f.company.id, principalType: "agent", principalId: f.agent.id, permissionKey: "agents:configure", scope: { agentIds: [targetAgentId] } },
+    ]);
+    await mkdir(targetRoot, { recursive: true });
+    await writeFile(join(targetRoot, "AGENTS.md"), "# Staging Chief\n\nShort seed instructions.\n");
+    // Same shape as the CAR-71 save: about 9.7 KB with typographic punctuation.
+    const content = "# Staging Chief — CarUnfold.com\n\n" + Array.from({ length: 120 }, (_, i) =>
+      `- Step ${i + 1}: confirm the owner’s priority, record the evidence and name the next action.\n`).join("");
+    expect(Buffer.byteLength(content)).toBeGreaterThan(9000);
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Set up the staging Chief", description: "Save the staging Chief instructions.",
+      status: "in_progress", workMode: "standard", assigneeAgentId: f.agent.id, responsibleUserId: f.userId }).returning();
+    const [run] = await db.insert(heartbeatRuns).values({ companyId: f.company.id, agentId: f.agent.id, status: "running", invocationSource: "assignment", triggerDetail: "system",
+      responsibleUserId: f.userId, contextSnapshot: { issueId: issue!.id } }).returning();
+    await db.update(issues).set({ executionRunId: run!.id, checkoutRunId: run!.id }).where(eq(issues.id, issue!.id));
+    const prepared = await prepareNativeHeartbeatRun({ db, run: run!, issue: issue!, environmentLeaseId: randomUUID() });
+    await db.update(heartbeatRuns).set({ driverKind: "openai_dot_mcp" }).where(eq(heartbeatRuns.id, run!.id));
+    await db.insert(nativeRunFinalizations).values({ runId: run!.id, companyId: f.company.id, issueId: issue!.id, phase: "observed" });
+    const [boundRun] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, run!.id));
+    const [contract] = await db.select().from(completionContracts).where(eq(completionContracts.id, boundRun!.completionContractId!));
+    const runtimeContext = nativeRuntimeContextFixture();
+    await writeFile(join(root, "AGENTS.md"), "Use Paperclip tools to save the instructions.");
+    runtimeContext.instructions.bundle.rootPath = root;
+    runtimeContext.aggregateDigest = canonicalNativeRuntimeContextDigest(runtimeContext);
+    const execution = buildNativeExecutionInput({ companyId: f.company.id, agentId: f.agent.id, runId: run!.id, issue: issue!,
+      taskPrompt: issue!.description!, normalizedSessionId: prepared.normalizedSessionId, provider: "openai_dot", dotBinding: f.snapshot,
+      workspace: { id: randomUUID(), cwd: root, repoUrl: null, repoRef: null, branchName: null }, runtimeContext,
+      completionContract: { id: contract!.id, sha256: contract!.canonicalSha256,
+        schemaVersion: contract!.schemaVersion, contract: contract!.contractJson as unknown as StrictCompletionContractInput } });
+    await db.update(heartbeatRuns).set({ runnerProfileJson: { nativeExecutionInput: execution } }).where(eq(heartbeatRuns.id, run!.id));
+    const server = createServer(); await new Promise<void>(done => server.listen(0, "127.0.0.1", done));
+    const address = server.address(); if (!address || typeof address === "string") throw new Error("Missing test server");
+    setupRunnerPrpWebSocketServer(server, { apiUrl: `http://127.0.0.1:${address.port}` });
+    const resultPromise = executePaperclipNativeSession({ db, execution, dotWorkspaceRoot: root, runnerInstanceId: prepared.runnerInstanceId,
+      useRunnerd: true, turnTimeoutMs: 45000, onEvent: async () => {}, onLog: async () => {} });
+    const session: { error?: unknown } = {};
+    void resultPromise.catch(error => { session.error = error; });
+    let assignment!: typeof dotRunnerAssignments.$inferSelect;
+    await vi.waitFor(async () => { if (session.error) throw session.error;
+      [assignment] = await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.runId, run!.id));
+      expect(assignment).toBeTruthy(); }, { timeout: 30000, interval: 50 });
+    const status = (requestId: string) => f.broker.operationStatus(f.principal, assignment.id, requestId);
+    await f.broker.operation(f.principal, assignment.id, randomUUID(), "accept", {});
+    const readId = randomUUID();
+    await f.broker.operation(f.principal, assignment.id, readId, "tool", { name: "read_agent_instructions", arguments: { targetAgentId } });
+    await vi.waitFor(async () => expect(await status(readId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
+    const baseRevisionId = ((await status(readId)) as { result: { revision: { id: string } } }).result.revision.id;
+    const writeId = randomUUID();
+    const write = { name: "update_agent_instructions", arguments: { targetAgentId, entryFile: "AGENTS.md", content, baseRevisionId } };
+    const saves = async () => db.select().from(activityLog).where(and(eq(activityLog.entityId, targetAgentId), eq(activityLog.action, "agent.files_updated")));
+    const cleanup = async () => {
+      await Promise.race([resultPromise.catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
+      await f.events.unsubscribe(f.principal, f.subscription); await f.events.stop();
+      server.closeAllConnections(); await new Promise<void>(done => server.close(() => done()));
+      await rm(home, { recursive: true, force: true });
+    };
+    return { f, run: run!, execution, assignment, targetAgentId, targetRoot, content, writeId, write, status, saves, session, resultPromise, cleanup };
+  }
+
+  it("settles a Dot instruction write larger than the Runner's 4 KiB preview exactly once", async () => {
+    const t = await dotInstructionRun();
+    try {
+      await t.f.broker.operation(t.f.principal, t.assignment.id, t.writeId, "tool", t.write);
+      await vi.waitFor(async () => {
+        if (t.session.error) throw t.session.error;
+        expect(await t.status(t.writeId)).toMatchObject({ status: "completed", isError: false });
+      }, { timeout: 15000, interval: 50 });
+      // The settled receipt identifies the revision without echoing its bytes.
+      const receipt = (await t.status(t.writeId)) as { result: { revision: Record<string, unknown>; changed: boolean } };
+      expect(receipt.result.revision).not.toHaveProperty("content");
+      expect(receipt.result.revision).toMatchObject({ contentHash: createHash("sha256").update(t.content).digest("hex"), byteLength: Buffer.byteLength(t.content) });
+      expect(receipt.result.changed).toBe(true);
+      // A retry with the same request ID replays the receipt; the file is written once.
+      await t.f.broker.operation(t.f.principal, t.assignment.id, t.writeId, "tool", t.write);
+      expect(await t.status(t.writeId)).toEqual(receipt);
+      expect(await readFile(join(t.targetRoot, "AGENTS.md"), "utf8")).toBe(t.content);
+      expect(await t.saves()).toHaveLength(1);
+      const [afterWrite] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, t.run.id));
+      expect(Object.keys(afterWrite!.resultJson!.instructionToolAttempts as Record<string, unknown>)).toEqual([`instruction:${t.writeId}`]);
+
+      const result = { reportedWorkDisposition: "completed", summary: "Saved the staging Chief instructions.",
+        completionClaim: { contractRevision: t.execution.completionContract.contract.revision, objectiveSatisfied: true,
+          criteria: t.execution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "passed", evidenceRefs: [] })), remainingWork: [] },
+        evidence: [], verification: [{ commandOrCheck: "read back AGENTS.md", status: "pass" }] };
+      const completionId = randomUUID();
+      await t.f.broker.operation(t.f.principal, t.assignment.id, completionId, "tool", { name: "paperclip_finish", arguments: result });
+      await vi.waitFor(async () => expect(await t.status(completionId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
+      await t.f.broker.operation(t.f.principal, t.assignment.id, randomUUID(), "finish", { result });
+      expect(await t.resultPromise).toMatchObject({ exitCode: 0 });
+      expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, t.assignment.id)))[0]).toMatchObject({ status: "settled" });
+      expect(await t.saves()).toHaveLength(1);
+    } catch (error) {
+      await Promise.race([t.resultPromise.catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
+      if (t.session.error) throw Object.assign(new Error(`Dot session failed: ${t.session.error instanceof Error ? t.session.error.message : String(t.session.error)}`), { cause: error });
+      throw error;
+    } finally { await t.cleanup(); }
+  }, 180000);
+
+  it("does not replay a committed Dot instruction write after the Runner disconnects", async () => {
+    const t = await dotInstructionRun();
+    // paperclip-runnerd carries its run ID on the command line.
+    const runnerPids = () => execFileSync("pgrep", ["-f", `paperclip-runnerd.*${t.run.id}`], { encoding: "utf8" })
+      .split("\n").filter(Boolean).map(Number);
+    const destination = join(realpathSync(t.targetRoot), "AGENTS.md");
+    const originalRename = fsPromises.rename.bind(fsPromises);
+    let writes = 0;
+    // Lose the Runner right after the instruction file commits, before it can
+    // settle the operation: the shape of the CAR-71 failure.
+    const rename = vi.spyOn(fsPromises, "rename").mockImplementation(async (source, target) => {
+      await originalRename(source, target);
+      if (target === destination) { writes++; for (const pid of runnerPids()) process.kill(pid, "SIGKILL"); }
+    });
+    try {
+      expect(runnerPids()).toHaveLength(1);
+      await t.f.broker.operation(t.f.principal, t.assignment.id, t.writeId, "tool", t.write);
+      await vi.waitFor(() => expect(t.session.error).toBeTruthy(), { timeout: 20000, interval: 50 });
+      expect(String((t.session.error as Error).message)).toContain("dot_runner_process_exited_recovery_required");
+      await vi.waitFor(async () => expect(await t.saves()).toHaveLength(1), { timeout: 10000, interval: 50 });
+      expect(writes).toBe(1);
+      expect(await readFile(destination, "utf8")).toBe(t.content);
+      // The failed run released the task, so the Dot cannot drive the request again.
+      await expect(t.f.broker.operation(t.f.principal, t.assignment.id, t.writeId, "tool", t.write))
+        .rejects.toThrow("The run no longer owns this task or its execution authority.");
+      // Give the run its authority back to reach the instruction write guard itself.
+      const issueId = t.run.contextSnapshot!.issueId as string;
+      await db.update(heartbeatRuns).set({ status: "running" }).where(eq(heartbeatRuns.id, t.run.id));
+      await db.update(issues).set({ status: "in_progress", executionRunId: t.run.id, checkoutRunId: t.run.id }).where(eq(issues.id, issueId));
+      const key = `instruction:${t.writeId}`;
+      const authority = new PaperclipRunnerToolAuthority(db, { companyId: t.f.company.id, issueId, agentId: t.f.agent.id, runId: t.run.id });
+      try {
+        // The committed write left its receipt: the same call replays it.
+        const replay = await authority.execute({ tool: "update_agent_instructions", callId: t.writeId, arguments: t.write.arguments }) as { revision: Record<string, unknown> };
+        expect(replay.revision).toMatchObject({ contentHash: createHash("sha256").update(t.content).digest("hex") });
+        expect(writes).toBe(1);
+        // With the receipt lost but the attempt reserved, the outcome is
+        // unknown and the write is still never repeated.
+        const [committed] = await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id, t.run.id));
+        const { [key]: _lost, ...receipts } = committed!.resultJson!.semanticToolReceipts as Record<string, unknown>;
+        expect(_lost).toBeTruthy();
+        expect(Object.keys(committed!.resultJson!.instructionToolAttempts as Record<string, unknown>)).toEqual([key]);
+        await db.update(heartbeatRuns).set({ resultJson: { ...committed!.resultJson, semanticToolReceipts: receipts } }).where(eq(heartbeatRuns.id, t.run.id));
+        await expect(authority.execute({ tool: "update_agent_instructions", callId: t.writeId, arguments: t.write.arguments }))
+          .rejects.toThrow("paperclip_runner_instruction_outcome_unknown");
+      } finally { authority.close(); }
+      await new Promise(resolve => setTimeout(resolve, 500));
+      expect(writes).toBe(1);
+      expect(await t.saves()).toHaveLength(1);
+    } finally { rename.mockRestore(); await t.cleanup(); }
+  }, 180000);
 
   it.each(["failed", "cancelled", "timed_out"])("reports %s admission without creating another wake or waiting for a nonexistent assignment", async status => {
     const f = await fixture();
