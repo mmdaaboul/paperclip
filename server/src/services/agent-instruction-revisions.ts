@@ -164,7 +164,11 @@ export function agentInstructionRevisionService(db: Db) {
     return currentRow(target, state.entryFile, bytes, actor);
   }
   function currentRow(target: InstructionTarget, entryFile: string, bytes: Buffer, actor?: RevisionActor): Revision {
-    return { ...target, id: agentFileToken(bytes), entryFile, contentBase64: bytes.toString("base64"),
+    // Copy only the owner. Commit inputs also carry `content`, which must not
+    // leak into revision metadata: receipts would echo the full bytes under
+    // `revision`, and Paperclip Runner fails closed when it has to shorten an
+    // identity-keyed value in a settled tool result (CAR-71).
+    return { companyId: target.companyId, agentId: target.agentId, id: agentFileToken(bytes), entryFile, contentBase64: bytes.toString("base64"),
       contentHash: createHash("sha256").update(bytes).digest("hex"), byteLength: bytes.length,
       parentRevisionId: null, baseRevisionId: null, restoredFromRevisionId: null, source: "api",
       actorAgentId: actor?.type === "agent" ? actor.agentId ?? null : null,
