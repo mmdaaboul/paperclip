@@ -2065,6 +2065,30 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       expect((await c.revisions()).map(row=>row.id)).toEqual([c.revisionId]);
     }),60000);
 
+    it("CAR-77: a brief that forbids a substitute file needs no attachment, and the saved document hands off to one Reviewer", () => withoutRunStart(async () => {
+      const base=await reviewBase();
+      await db.update(issues).set({description:"In its single authorized Builder run, save the first `smoke-result` revision on that same execution issue. Read it back and verify the exact key, title, body, immutable revision ID and originating Builder run. Save no substitute file or deliverable-only evidence."}).where(eq(issues.id,base.issue.id));
+      const c=await submittingBuilder(base);
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      expect(typeof await c.submit(canonical)).toBe("string");
+      await c.settle(canonical);
+      const runsBefore=await c.runs();
+      expect(await c.finalize()).toMatchObject({phase:"committed"});
+      await c.deliver(); await c.deliver();
+      expect(await c.f.read()).toMatchObject({status:"in_review",assigneeAgentId:c.f.reviewer.id});
+      expect(added(runsBefore,await c.runs())).toMatchObject([{agentId:c.f.reviewer.id,status:"queued"}]);
+      expect((await c.f.ledger()).admissions).toHaveLength(1);
+    }),60000);
+
+    it("CAR-77: a mixed instruction that still asks for a PDF still requires the attachment", () => withoutRunStart(async () => {
+      const base=await reviewBase();
+      await db.update(issues).set({description:"Save no local file, but attach the requested PDF."}).where(eq(issues.id,base.issue.id));
+      const c=await submittingBuilder(base);
+      const before=await c.snapshot();
+      await expect(c.submit(`document:smoke-result#revision:${c.revisionId}`)).rejects.toThrow("requested file has no accessible delivery evidence");
+      expect(await c.snapshot()).toEqual(before);
+    }),60000);
+
     it("CAR-81: without a configured review handoff, submission keeps its previous acceptance of the report", () => withoutRunStart(async () => {
       const f=await seed();
       await db.update(issues).set({executionPolicy:null}).where(eq(issues.id,f.issue.id));
