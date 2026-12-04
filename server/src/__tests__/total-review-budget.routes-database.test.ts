@@ -2324,15 +2324,17 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       return {asset:asset!,attachment:attachment!,bytes};
     };
     const listed=await evidence("exact candidate evidence",f.candidate.runId),unlisted=await evidence("unlisted",f.candidate.runId),foreign=await evidence("other run",f.reviewerRun.id);
+    // CAR-91 M2: a Builder may cite its register_deliverable receipt instead of the bare attachment id.
+    const delivered=await evidence("delivered candidate evidence",f.candidate.runId),foreignDelivered=await evidence("other run deliverable",f.reviewerRun.id);
     const proof=(await (await import("../services/native-runtime/native-stage-review.js")).getNativeStageReviewAssignment(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,contextSnapshot:f.context}))!;
-    const resultJson=structuredClone(proof.result.resultJson) as any;resultJson.result={...resultJson.result,artifacts:[{ref:listed.attachment.id,kind:"attachment"},{ref:foreign.attachment.id,kind:"attachment"}]};
+    const resultJson=structuredClone(proof.result.resultJson) as any;resultJson.result={...resultJson.result,artifacts:[{ref:listed.attachment.id,kind:"attachment"},{ref:foreign.attachment.id,kind:"attachment"},{ref:`deliverable:${delivered.attachment.id}`,kind:"deliverable"},{ref:`deliverable:${foreignDelivered.attachment.id}`,kind:"deliverable"}]};
     await db.update(nativeRunResults).set({resultJson}).where(eq(nativeRunResults.id,proof.result.id));
     const protectedRun=await qualifyProtectedReview(f,false,"claude");
     try {
       expect(protectedRun.execution.provider).toMatchObject({kind:"acpx",agent:"claude"});expect(protectedRun.execution.session.driverKind).toBe("acpx_runtime");
       expect(protectedRun.admission.workspaceAccess.policy).toMatchObject({readOnlyWorkspace:true,referenceDirectories:[]});
       expect(protectedRun.admission.instructionFile.path).toBe(".paperclip/reviewer-admission.json");
-      const storage={provider:"local_disk",getObject:vi.fn(async(_company:string,key:string)=>({stream:Readable.from([[listed,unlisted,foreign].find(item=>item.asset.objectKey===key)!.bytes])}))};
+      const storage={provider:"local_disk",getObject:vi.fn(async(_company:string,key:string)=>({stream:Readable.from([[listed,unlisted,foreign,delivered,foreignDelivered].find(item=>item.asset.objectKey===key)!.bytes])}))};
       const {PaperclipRunnerToolAuthority}=await import("../services/native-runtime/paperclip-runner-tool-authority.js");
       const authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,storage:storage as never,
         nativeStageReview:{nativeStageDecisionId:f.context.nativeStageDecisionId,nativeStageAdmissionId:f.context.nativeStageAdmissionId,nativeStageStatusVersion:f.context.nativeStageStatusVersion}});
@@ -2340,12 +2342,14 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       expect(authority.definitions().map(tool=>tool.name)).toEqual(expect.arrayContaining(["list_review_attachments","read_review_attachment","resolve_stage_review"]));
       expect(authority.definitions().map(tool=>tool.name)).not.toContain("read_task_attachment");
       // Only the candidate run's listed file; not an unlisted one, not another run's.
-      expect((await call("list_review_attachments") as any).attachments.map((row:any)=>row.attachmentId)).toEqual([listed.attachment.id]);
+      expect((await call("list_review_attachments") as any).attachments.map((row:any)=>row.attachmentId).sort()).toEqual([listed.attachment.id,delivered.attachment.id].sort());
       expect(await call("read_review_attachment",{attachmentId:listed.attachment.id})).toMatchObject({content:"exact candidate evidence",sha256:listed.asset.sha256,contentTrust:"untrusted_attachment"});
       expect(await call("read_review_attachment",{attachmentId:unlisted.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
       expect(await call("read_review_attachment",{attachmentId:foreign.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
+      expect(await call("read_review_attachment",{attachmentId:delivered.attachment.id})).toMatchObject({content:"delivered candidate evidence",sha256:delivered.asset.sha256});
+      expect(await call("read_review_attachment",{attachmentId:foreignDelivered.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
       await expect(call("read_task_attachment",{attachmentId:listed.attachment.id})).rejects.toThrow();
-      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId,f.company.id),eq(activityLog.action,"review.attachment_read")))).toHaveLength(1);
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId,f.company.id),eq(activityLog.action,"review.attachment_read")))).toHaveLength(2);
       // Independent native verdict, then the separate human final gate.
       const body={id:randomUUID(),outcome:"approved",body:"Claude Reviewer approved the exact candidate"};
       await call("resolve_stage_review",body);authority.close();

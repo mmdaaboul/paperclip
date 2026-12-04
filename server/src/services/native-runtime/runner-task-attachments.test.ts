@@ -6,7 +6,7 @@ import { eq } from "drizzle-orm";
 import { activityLog, agents, assets, companies, createDb, heartbeatRuns, issueAttachments, issues, runnerApiResponseReservations } from "@paperclipai/db";
 import { startEmbeddedPostgresTestDatabase } from "../../__tests__/helpers/embedded-postgres.js";
 import type { StorageService } from "../../storage/types.js";
-import { TaskAttachmentReadCache } from "./runner-task-attachments.js";
+import { TaskAttachmentReadCache, reviewAttachmentScope } from "./runner-task-attachments.js";
 import { runnerApiCatalog } from "./runner-api-catalog.js";
 import { PaperclipRunnerToolAuthority } from "./paperclip-runner-tool-authority.js";
 
@@ -178,5 +178,46 @@ describe("Dot assigned-task attachment reading", () => {
     expect(await f.call("read_task_attachment", { attachmentId: f.attachment.id, encoding: "base64" })).toMatchObject({ content: f.body.toString("base64"), encoding: "base64", nextOffset: null });
     const empty = await fixture(Buffer.alloc(0));
     expect(await empty.call("read_task_attachment", { attachmentId: empty.attachment.id })).toMatchObject({ content: "", byteSize: 0, nextOffset: null });
+  });
+});
+
+const RUN = "889a4ceb-0000-4000-8000-000000000001";
+const A = "9d818be5-d3d3-4ebd-97f8-850cbf4ad804";
+const B = "893779ae-814e-49bd-b32a-8864f1a45446";
+const C = "74bc4d67-252a-402c-8294-89b493f10602";
+const ASSET = "b83ead10-d53a-4a4c-823d-f5e41101f515";
+const scope = (artifacts: unknown) => reviewAttachmentScope(RUN, { result: { artifacts } });
+
+describe("reviewAttachmentScope", () => {
+  it("reads every form the server accepts as an attachment citation", () => {
+    // CAR-91's Builder cited kind attachment/asset; the CAR-91 M2 Builder cited the register_deliverable receipt.
+    expect(scope([
+      { kind: "document", ref: "document:checkout-qualification-result#revision:de271397-0e34-473c-9ab9-be93f9d559c8" },
+      { kind: "attachment", ref: A },
+      { kind: "asset", ref: ASSET },
+      { kind: "deliverable", ref: `deliverable:${B}` },
+      { kind: "file", ref: `/api/attachments/${C.toUpperCase()}/content?download=1` },
+    ])).toEqual({ originatingRunId: RUN, attachmentIds: [A, B, C], assetIds: [ASSET] });
+  });
+
+  it("ignores everything that does not name exactly one attachment or asset", () => {
+    expect(scope([
+      { kind: "work_product", ref: A },
+      { kind: "issue_document_revision", ref: A },
+      { kind: "attachment", ref: "not-a-uuid" },
+      { kind: "deliverable", ref: "deliverable:not-a-uuid" },
+      { kind: "deliverable", ref: B },
+      { kind: "file", ref: `/api/attachments/${C}/content/extra` },
+      { kind: "file", ref: `https://example.invalid/api/attachments/${C}/content` },
+      { kind: "attachment" },
+      null,
+      "deliverable:" + B,
+    ])).toEqual({ originatingRunId: RUN, attachmentIds: [], assetIds: [] });
+    expect(reviewAttachmentScope(RUN, null)).toEqual({ originatingRunId: RUN, attachmentIds: [], assetIds: [] });
+    expect(reviewAttachmentScope(RUN, { result: { artifacts: "x" } })).toEqual({ originatingRunId: RUN, attachmentIds: [], assetIds: [] });
+  });
+
+  it("deduplicates the same attachment cited twice", () => {
+    expect(scope([{ kind: "attachment", ref: A }, { kind: "deliverable", ref: `deliverable:${A.toUpperCase()}` }]).attachmentIds).toEqual([A]);
   });
 });
