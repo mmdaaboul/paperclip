@@ -2020,6 +2020,25 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       expect(await c.snapshot()).toEqual(before);
     }),60000);
 
+    it("CAR-81: a failed refusal audit write still delivers the exact correction to the Builder", () => withoutRunStart(async () => {
+      const c=await submittingBuilder(await reviewBase());
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      const events=await import("../services/heartbeat-run-events.js");
+      const append=vi.spyOn(events,"appendHeartbeatRunEvent").mockRejectedValueOnce(new Error("canceling statement due to lock timeout"));
+      try {
+        const refusal=await c.submit(c.revisionId).then(()=>null,(error:Error)=>error.message);
+        expect(append).toHaveBeenCalledOnce();
+        expect(refusal).toContain("Completion report not accepted yet");
+        expect(refusal).toContain(`replace "${c.revisionId}" with "${canonical}"`);
+        expect(refusal).not.toContain("lock timeout");
+      } finally { append.mockRestore(); }
+      const refused=await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId,c.runId),eq(heartbeatRunEvents.eventType,"native.handoff_evidence_refused")));
+      expect(refused).toEqual([]);
+      // The next refusal records normally.
+      await expect(c.submit(c.revisionId)).rejects.toThrow(canonical);
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId,c.runId),eq(heartbeatRunEvents.eventType,"native.handoff_evidence_refused")))).toHaveLength(1);
+    }),60000);
+
     it("CAR-81: the corrected report hands the exact saved revision to one independent Reviewer, whose approval still waits for the human", () => withoutRunStart(async () => {
       const c=await submittingBuilder(await reviewBase());
       const canonical=`document:smoke-result#revision:${c.revisionId}`;

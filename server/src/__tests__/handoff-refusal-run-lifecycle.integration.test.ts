@@ -43,6 +43,11 @@ import { instanceSettingsService } from "../services/instance-settings.js";
 import { nativeCompletionFeedback } from "../services/native-runtime/native-completion-feedback.js";
 import { PaperclipRunnerToolAuthority } from "../services/native-runtime/paperclip-runner-tool-authority.js";
 
+// The task prompt the provider receives, from the model envelope in the turn message.
+function readPrompt(message: { text?: string }) {
+  try { return String((JSON.parse(message.text ?? "{}") as { task?: { prompt?: string } }).task?.prompt ?? ""); }
+  catch { return String(message.text ?? ""); }
+}
 const CHECK = "read_document(smoke-result): verify exact key, title, body, no terminal newline, and revision against same-run write receipt";
 
 describe("Reviewer handoff refusal through the native run lifecycle", () => {
@@ -92,7 +97,7 @@ describe("Reviewer handoff refusal through the native run lifecycle", () => {
       assigneeAgentId: builder.id, responsibleUserId: userId, workMode: "standard", executionPolicy: policy, reviewPolicy: "human_only",
       executionWorkspaceSettings: { mode: "shared_workspace" } });
 
-    const turns: Array<{ agentId: string; runId: string; turnId: string; continuation: boolean }> = [];
+    const turns: Array<{ agentId: string; runId: string; turnId: string; continuation: boolean; via: "open" | "recover"; prompt: string }> = [];
     const refusals: string[] = [];
     let builderRunId: string | null = null, revisionId: string | null = null, canonical: string | null = null;
     let closeAdmission: (() => void) | null = null;
@@ -106,7 +111,7 @@ describe("Reviewer handoff refusal through the native run lifecycle", () => {
         completionClaim: { contractRevision: contract.revision, objectiveSatisfied: true,
           criteria: contract.criteria.map(criterion => ({ criterionId: criterion.id, status: "satisfied", evidenceRefs: [ref] })), remainingWork: [] },
         verification: [{ status: "passed", commandOrCheck: CHECK, artifactRef: ref }] });
-      const makeSession = (): NativeSession => {
+      const makeSession = (via: "open" | "recover"): NativeSession => {
         let turnId: string | null = null, accepted: ReturnType<typeof report> | null = null, turnSeq = 0;
         let started!: () => void;
         const turnStarted = new Promise<void>(resolve => { started = resolve; });
@@ -123,7 +128,7 @@ describe("Reviewer handoff refusal through the native run lifecycle", () => {
           async startTurn(input) {
             turnSeq = turns.length + 1;
             turnId = `turn-${runId}-${turnSeq}`;
-            turns.push({ agentId, runId, turnId, continuation: input.continuation === true });
+            turns.push({ agentId, runId, turnId, continuation: input.continuation === true, via, prompt: readPrompt(input.message) });
             try {
               if (agentId !== builder.id) return { turnId };
               const firstBuilderTurn = builderRunId === null;
@@ -164,8 +169,8 @@ describe("Reviewer handoff refusal through the native run lifecycle", () => {
         async descriptor() { return { kind: "mock", name: "handoff-refusal-backend", version: "1",
           capabilities: { resume: true, typedEvents: true, steering: false, interruption: true, structuredResult: true },
           runtimeContextCapabilities: { instructions: "native", skills: "native", mcp: "native" } }; },
-        async openSession() { return makeSession(); },
-        async recoverSession() { return { recovered: true, session: makeSession() }; },
+        async openSession() { return makeSession("open"); },
+        async recoverSession() { return { recovered: true, session: makeSession("recover") }; },
       };
     };
     const heartbeat = heartbeatService(db, { nativeSessionBackendFactory: backendFactory });
@@ -214,6 +219,10 @@ describe("Reviewer handoff refusal through the native run lifecycle", () => {
       // Three provider turns, all in the Builder's original run: the first and two same-run resumes.
       expect(s.turns.map(turn => [turn.agentId, turn.runId])).toEqual([[s.builder.id, first!.id], [s.builder.id, first!.id], [s.builder.id, first!.id]]);
       expect(s.turns.filter(turn => turn.agentId === s.reviewer.id)).toEqual([]);
+      // The two resumes recover the same provider session and resend the original task wake.
+      expect(s.turns.map(turn => turn.via)).toEqual(["open", "recover", "recover"]);
+      expect(s.turns.slice(1).every(turn => turn.prompt.includes("reason: issue_assigned"))).toBe(true)
+      console.info("TURNS", JSON.stringify(s.turns.map(turn => ({ via: turn.via, continuation: turn.continuation, prompt: turn.prompt.slice(0, 400) }))));
       const wakes = await s.wakes();
       // Only the original assignment wake; same-run recovery writes no wake rows.
       expect(wakes.map(wake => [wake.agentId, wake.reason, wake.runId])).toEqual([[s.builder.id, "issue_assigned", first!.id]]);

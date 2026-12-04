@@ -10,6 +10,7 @@ import { classifyNativeEvidence } from "./evidence-classifier.js";
 import { nativeCompletionEvidenceAccepted, nativeEvidenceRejectionReasons } from "./status-arbiter.js";
 import { nativeReviewHandoffCandidate } from "./native-review-cycle-budget.js";
 import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
+import { logger } from "../../middleware/logger.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -109,12 +110,15 @@ async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string;
   const reasons = nativeEvidenceRejectionReasons(assessment);
   // One audit event per refusal. It changes no task state, document, wake,
   // run status or review cycle; it lets the board see why a run that then ends
-  // without resubmitting was stopped.
+  // without resubmitting was stopped. Best effort: the Builder always gets the
+  // correction, and without the event the board keeps its generic action.
   await appendHeartbeatRunEvent(db, { companyId: binding.companyId, runId: binding.runId, agentId: binding.agentId,
     eventType: NATIVE_HANDOFF_EVIDENCE_REFUSED_EVENT, stream: "system", level: "warn",
     message: "Completion report refused before Reviewer handoff: its evidence could not be verified.",
     payload: { code: "review_handoff_evidence_refused", reasons: reasons.slice(0, 20), corrections: replacements.slice(0, 10),
-      currentRevisions: current.slice(0, 10) } });
+      currentRevisions: current.slice(0, 10) } }).catch((error: unknown) => {
+    logger.warn({ err: error, runId: binding.runId }, "handoff evidence refusal audit event was not recorded");
+  });
   // Correction first: some provider drivers truncate tool errors (Codex keeps
   // 1,024 characters), so the fix must come before the reasons.
   throw new Error([
