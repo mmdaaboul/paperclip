@@ -55,6 +55,14 @@ describe("explicit file output requirements", () => {
     "Write report.txt and return it. This is an internal verification file, not a deliverable.",
     "Write report.txt and send it as an attachment in your response. This is an internal verification file, not a deliverable.",
     "Write report.txt. This is an internal verification file, not a deliverable. Send it as a download link in your response.",
+    // CAR-77 regression: a prohibition clause does not cancel a genuine request
+    // in the same sentence, and quantity idioms after "no" are not prohibitions.
+    "Save no local file, but attach the requested PDF.",
+    "Save no substitute file, but attach the requested PDF.",
+    "Attach no more than one PDF.",
+    "Provide no fewer than two CSV files.",
+    "Send without delay the report.pdf.",
+    "Export without the header row a CSV file.",
   ])("recognizes an explicit output request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
@@ -125,6 +133,12 @@ describe("explicit file output requirements", () => {
     "Write internal-proof.txt and send it as a code block in your response. This is an internal verification file, not a deliverable.",
     "Write internal-proof.txt and return it in my reply. This is an internal verification file, not a deliverable.",
     "Write internal-proof.txt and provide it as plain text. This is an internal verification file, not a deliverable.",
+    // CAR-77: the exact contract sentence is a prohibition, not a file request.
+    "Save no substitute file or deliverable-only evidence.",
+    "In its single authorized Builder run, save the first `smoke-result` revision on that same execution issue. Save no substitute file or deliverable-only evidence.",
+    "Save no local file.",
+    "Create no substitute files.",
+    "Export no duplicate CSV files.",
   ])("does not require a file for a text or source-review request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });

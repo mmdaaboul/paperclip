@@ -132,7 +132,11 @@ export function explicitlyRequestsFileOutput(objective: string): boolean {
           const suffix = output.slice(match.index + match[0].length);
           // "Create no files" is a prohibition, even though it contains a creation
           // verb. Negate this object only; another explicit output can still count.
-          if (/\b(?:no|zero|without(?:\s+(?:any|a|an))?)\s+(?:(?:new|temporary|downloadable|attached|additional)\s+)*$/iu.test(prefix)) return false;
+          // Up to three descriptive words may sit between "no" and the object
+          // ("Save no substitute file", CAR-77). Determiners, prepositions and
+          // quantity or timing idioms ("no more than", "without delay the")
+          // end the phrase, so the object stays requested.
+          if (/\b(?:no|zero|without(?:\s+(?:any|a|an))?)\s+(?:(?!(?:the|a|an|this|that|these|those|my|your|our|their|its|his|her|more|less|fewer|later|earlier|sooner|delay|matter|doubt|exception|fail|than|of|to|for|from|in|on|at|by|with|as|into|and|or|but)\b)[\p{L}][\p{L}\p{N}_-]*\s+){0,3}$/iu.test(prefix)) return false;
           // "Write a summary of this PDF" names input, not a requested file.
           // Explicit export destinations still count after such input references.
           const json = /\.json$/iu.test(match[0]);
