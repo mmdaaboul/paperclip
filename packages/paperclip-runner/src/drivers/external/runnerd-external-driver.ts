@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { resolveCompletionContinuation } from "../completion-continuation.js";
+import { redactRunnerCredentialKeys } from "./runner-credential-keys.js";
 import { createHash, randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import type { HarnessRuntimeRequest, HarnessRuntimeRequestHandoff, HarnessRuntimeRequestResolution, HarnessDriver, HarnessDriverDescriptor, HarnessSession, OpenHarnessSessionInput, PersistedHarnessSession } from "../../contracts/harness-driver.js";
@@ -199,7 +200,8 @@ class RunnerdExternalSession implements HarnessSession {
       const result = await o.dynamicToolHandler({ tool: call.operationId, callId: call.callId,
         threadId: o.identity.normalizedSessionId, turnId: o.identity.turnId, arguments: call.input });
       const outcome = result && typeof result === "object" ? (result as Record<string, unknown>).outcome : undefined;
-      return { result, isError: typeof outcome === "string" && !["completed", "succeeded", "success"].includes(outcome) };
+      // The Runner refuses a settled result whose credential-key redaction changes an identity field (CAR-82).
+      return { result: redactRunnerCredentialKeys(result), isError: typeof outcome === "string" && !["completed", "succeeded", "success"].includes(outcome) };
     };
     const core = this.#core = new DurablePrpControlPlane({
       identity: o.identity, stateDirectory: resolve(o.stateDirectory, "control-plane"),
@@ -217,9 +219,11 @@ class RunnerdExternalSession implements HarnessSession {
         this.#wake();
       },
       onSemanticToolInput: handleSemanticInput,
-      recoverSemanticToolInput: async call =>
-        call.operationId === "paperclip_finish" || call.operationId === "paperclip_block"
-          ? handleSemanticInput(call) : o.recoverSemanticToolInput?.(call) ?? null,
+      recoverSemanticToolInput: async call => {
+        if (call.operationId === "paperclip_finish" || call.operationId === "paperclip_block") return handleSemanticInput(call);
+        const recovered = await o.recoverSemanticToolInput?.(call) ?? null;
+        return recovered ? { ...recovered, result: redactRunnerCredentialKeys(recovered.result) } : null;
+      },
     });
     // Rehydrate the projection from the authenticated transport journal. Broker
     // persistence happens before ACK, so these events have durable projections.
