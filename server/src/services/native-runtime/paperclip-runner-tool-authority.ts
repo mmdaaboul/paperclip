@@ -1965,6 +1965,11 @@ export class PaperclipRunnerToolAuthority {
         created: write.created,
         document: write.document,
         documentHref: `/${encodeURIComponent(target.issuePrefix)}/issues/${encodeURIComponent(target.identifier ?? this.binding.issueId)}#document-${encodeURIComponent(write.document.key)}`,
+        // The exact completion evidence reference for this saved revision:
+        // cite it in evidence[].ref, the criterion's evidenceRefs and the
+        // passed verification's artifactRef.
+        ...(write.document.latestRevisionId
+          ? { evidenceRef: `document:${write.document.key}#revision:${write.document.latestRevisionId}` } : {}),
       };
     });
     if (publication) publishActivity(publication);

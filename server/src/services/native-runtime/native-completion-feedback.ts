@@ -6,6 +6,9 @@ import { eligibleIssueMonitorWait } from "../issue-monitors.js";
 import { assertNativeCaseHandoffResult } from "./native-case-handoff.js";
 import { activeIssueInteractionCondition, ordinaryQuestionCondition } from "../issue-question-context.js";
 import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./native-deliverable-feedback.js";
+import { classifyNativeEvidence } from "./evidence-classifier.js";
+import { nativeCompletionEvidenceAccepted, nativeEvidenceRejectionReasons } from "./status-arbiter.js";
+import { nativeReviewHandoffCandidate } from "./native-review-cycle-budget.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -21,7 +24,10 @@ import {
   agents,
   heartbeatRuns,
   completionContracts,
+  documentRevisions,
+  documents,
   issueApprovals,
+  issueDocuments,
   issueThreadInteractions,
   issues,
   type Db,
@@ -42,6 +48,68 @@ function record(value: unknown): Record<string, unknown> {
 async function savedDocumentLinks(db: Db, run: typeof heartbeatRuns.$inferSelect, issue: typeof issues.$inferSelect) {
   const saved = await publishedTaskDocuments(db, { companyId: run.companyId, issueId: issue.id });
   return saved.map(document => `[Saved document](${document.href})`);
+}
+
+/** Refusals per run before a still-unverified handoff is accepted, so that
+ * finalization's board blocker (CAR-69) applies instead of a refusal loop or
+ * a missing-result recovery. In-process only: a restarted server allows the
+ * same bounded number again.
+ */
+export const NATIVE_HANDOFF_EVIDENCE_CORRECTIONS = 2;
+const handoffEvidenceCorrections = new Map<string, number>();
+
+function takeHandoffEvidenceCorrection(runId: string): boolean {
+  const used = handoffEvidenceCorrections.get(runId) ?? 0;
+  if (used >= NATIVE_HANDOFF_EVIDENCE_CORRECTIONS) return false;
+  if (handoffEvidenceCorrections.size >= 1_000 && !handoffEvidenceCorrections.has(runId)) {
+    handoffEvidenceCorrections.delete(handoffEvidenceCorrections.keys().next().value!);
+  }
+  handoffEvidenceCorrections.set(runId, used + 1);
+  return true;
+}
+
+/** A Builder's done report hands the task to its configured Reviewer. Apply
+ * finalization's evidence rules before accepting it, so a reference the
+ * server cannot verify is corrected in this run. Nothing is written: no
+ * document, result, Reviewer wake or review cycle. Finalization stays
+ * authoritative and still blocks a handoff it refuses.
+ */
+async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string; issueId: string; runId: string },
+  contract: typeof completionContracts.$inferSelect, result: PrpStructuredRunResult) {
+  const assessment = await classifyNativeEvidence({ db, ...binding, contract: record(contract.contractJson),
+    result: result as unknown as Record<string, unknown> });
+  if (nativeCompletionEvidenceAccepted(assessment, contract.risk === "low" && contract.completionAuthority === "agent_claim_policy")) return;
+  if (!takeHandoffEvidenceCorrection(binding.runId)) return;
+  // Only a bare ID that is exactly the current revision this run saved on this
+  // task is mapped to its reference. Anything else gets the format alone.
+  const saved = await db.select({ key: issueDocuments.key, revisionId: documents.latestRevisionId })
+    .from(issueDocuments)
+    .innerJoin(documents, and(eq(documents.id, issueDocuments.documentId), eq(documents.companyId, binding.companyId)))
+    .innerJoin(documentRevisions, and(eq(documentRevisions.id, documents.latestRevisionId),
+      eq(documentRevisions.documentId, documents.id), eq(documentRevisions.companyId, binding.companyId),
+      eq(documentRevisions.createdByRunId, binding.runId)))
+    .where(and(eq(issueDocuments.companyId, binding.companyId), eq(issueDocuments.issueId, binding.issueId)));
+  const canonical = new Map(saved.flatMap(({ key, revisionId }) => revisionId
+    ? [[revisionId.toLowerCase(), `document:${key}#revision:${revisionId}`] as const] : []));
+  const unaccepted = [...new Set([
+    ...assessment.criterionAssessments.flatMap(entry => entry.evidenceRefs),
+    ...assessment.verificationAssessments.flatMap(entry => entry.evidenceRef ? [entry.evidenceRef] : []),
+  ].filter(entry => entry.outcome !== "accepted").map(entry => entry.ref))];
+  const replacements = unaccepted.flatMap(ref => {
+    const exact = canonical.get(ref.trim().toLowerCase());
+    return exact ? [`replace ${JSON.stringify(ref)} with ${JSON.stringify(exact)}`] : [];
+  });
+  const current = [...canonical.values()];
+  throw new Error([
+    "Completion report not accepted yet: this done report hands the task to its Reviewer, and the server could not verify its evidence.",
+    `Reasons: ${nativeEvidenceRejectionReasons(assessment).join("; ") || "completion evidence incomplete"}.`,
+    "Cite a task document saved in this run as document:<key>#revision:<revisionId>, using its current revision.",
+    "Put that exact reference in evidence[].ref, in completionClaim.criteria[].evidenceRefs for the criterion it supports, and as verification[].artifactRef for the passed check.",
+    ...(replacements.length ? [`Corrections: ${replacements.join("; ")}.`]
+      : current.length ? [`Current revisions saved by this run: ${current.join(", ")}.`] : []),
+    "Do not rewrite the document or repeat completed work. Resubmit paperclip_finish with the corrected report in this turn.",
+    "No Reviewer was started and no review cycle was used.",
+  ].join(" ").slice(0, 4_000));
 }
 
 /** Read current constraints before accepting the report, not a premature status commit. */
@@ -117,8 +185,9 @@ export async function nativeCompletionFeedback(
   // Bind feedback to this run, not the first contract from a reused session or
   // an unrelated newer run. Reject before admitting the result so the provider
   // can correct the report in the same turn.
+  let contract: typeof completionContracts.$inferSelect | undefined;
   if (run.completionContractId) {
-    const contract = await db.select().from(completionContracts).where(and(
+    contract = await db.select().from(completionContracts).where(and(
       eq(completionContracts.id, run.completionContractId),
       eq(completionContracts.companyId, run.companyId),
       eq(completionContracts.issueId, issue.id),
@@ -168,6 +237,9 @@ export async function nativeCompletionFeedback(
     companyId: run.companyId, issueId: issue.id, runId,
   })) {
     throw new Error("First-task proposal requires a persisted human decision before completing onboarding. The opening answer supplies scope, not approval. Present the proposal and keep this task in_review until the human accepts or rejects it; acknowledge a rejection without executing that work.");
+  }
+  if (result.reportedWorkDisposition === "done" && contract && nativeReviewHandoffCandidate(issue, run.agentId)) {
+    await assertReviewHandoffEvidence(db, { companyId: run.companyId, issueId: issue.id, runId }, contract, result);
   }
   const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
   const objective = typeof continuation?.objective === "string"

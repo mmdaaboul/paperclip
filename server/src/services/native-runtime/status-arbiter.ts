@@ -119,8 +119,9 @@ export function supersedeStaleOwnerCompletion(
   };
 }
 
-function rejectedReviewHandoffAction(assessment: NativeEvidenceAssessment, rejection?: string) {
-  const reasons = rejection ? [rejection] : [
+/** Why the server did not accept a done report's completion evidence. */
+export function nativeEvidenceRejectionReasons(assessment: NativeEvidenceAssessment): string[] {
+  return [
     ...(assessment.contractRevisionMatches === false ? ["completion claim does not match the current contract revision"] : []),
     ...(assessment.criterionAssessments ?? []).filter(entry => entry.outcome !== "accepted")
       .map(entry => `criterion ${entry.criterionId}: ${entry.reasonCode}`),
@@ -131,6 +132,38 @@ function rejectedReviewHandoffAction(assessment: NativeEvidenceAssessment, rejec
     ...((assessment.verificationAssessments ?? []).length === 0 ? ["no passed verification was reported"] : []),
     ...(assessment.hasBlockingRemainingWork ? ["remaining work blocks completion"] : []),
   ];
+}
+
+/** The arbiter's completion rule for a done report: verified evidence, or a
+ * low-risk contract's accepted claim policy. Submission feedback uses the same
+ * rule, so a report refused there is one finalization would refuse.
+ */
+export function nativeCompletionEvidenceAccepted(assessment: NativeEvidenceAssessment, completionClaimPolicyAccepted: boolean | undefined): boolean {
+  const evidenceComplete =
+    assessment.reportedDisposition === "done" &&
+    assessment.objectiveSatisfied &&
+    assessment.allCriteriaSatisfied &&
+    assessment.verificationPassed &&
+    !assessment.hasFailedVerification &&
+    assessment.attentionRequests.length === 0 &&
+    !assessment.hasBlockingRemainingWork;
+  const policyClaimComplete =
+    completionClaimPolicyAccepted === true &&
+    assessment.reportedDisposition === "done" &&
+    assessment.contractRevisionMatches &&
+    assessment.objectiveClaimSatisfied &&
+    assessment.criterionAssessments.length > 0 &&
+    assessment.criterionAssessments.every(
+      (entry) => entry.claimStatus === "satisfied",
+    ) &&
+    !assessment.hasFailedVerification &&
+    assessment.attentionRequests.length === 0 &&
+    !assessment.hasBlockingRemainingWork;
+  return evidenceComplete || policyClaimComplete;
+}
+
+function rejectedReviewHandoffAction(assessment: NativeEvidenceAssessment, rejection?: string) {
+  const reasons = rejection ? [rejection] : nativeEvidenceRejectionReasons(assessment);
   return [
     "Reviewer handoff refused: the Builder reported done, but the server did not accept its completion evidence.",
     `Reasons: ${reasons.length ? reasons.join("; ") : "completion evidence incomplete"}.`,
@@ -435,27 +468,7 @@ export function arbitrateNativeStatus(input: {
         nextAction: "Request or resume the task's required quality review for exact output versions; do not repeat completed work or create a generic completion approval.", agentId: input.agentId }],
     };
   }
-  const evidenceComplete =
-    input.assessment.reportedDisposition === "done" &&
-    input.assessment.objectiveSatisfied &&
-    input.assessment.allCriteriaSatisfied &&
-    input.assessment.verificationPassed &&
-    !input.assessment.hasFailedVerification &&
-    input.assessment.attentionRequests.length === 0 &&
-    !input.assessment.hasBlockingRemainingWork;
-  const policyClaimComplete =
-    input.completionClaimPolicyAccepted === true &&
-    input.assessment.reportedDisposition === "done" &&
-    input.assessment.contractRevisionMatches &&
-    input.assessment.objectiveClaimSatisfied &&
-    input.assessment.criterionAssessments.length > 0 &&
-    input.assessment.criterionAssessments.every(
-      (entry) => entry.claimStatus === "satisfied",
-    ) &&
-    !input.assessment.hasFailedVerification &&
-    input.assessment.attentionRequests.length === 0 &&
-    !input.assessment.hasBlockingRemainingWork;
-  const complete = evidenceComplete || policyClaimComplete;
+  const complete = nativeCompletionEvidenceAccepted(input.assessment, input.completionClaimPolicyAccepted);
   if (complete && input.hasPendingChildCompletion) {
     return {
       policyVersion: NATIVE_STATUS_ARBITER_POLICY_VERSION,
