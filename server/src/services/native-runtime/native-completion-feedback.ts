@@ -9,6 +9,7 @@ import { publishedTaskDocuments, validateNativeDeliverableEvidence } from "./nat
 import { classifyNativeEvidence } from "./evidence-classifier.js";
 import { nativeCompletionEvidenceAccepted, nativeEvidenceRejectionReasons } from "./status-arbiter.js";
 import { nativeReviewHandoffCandidate } from "./native-review-cycle-budget.js";
+import { appendHeartbeatRunEvent } from "../heartbeat-run-events.js";
 import { findAutomaticCompletionReviews } from "./automatic-completion-reviews.js";
 import { findSupersededExternalReviewRequests } from "./superseded-external-review-requests.js";
 import { evaluateAgentInvokabilityFromDb } from "../agent-invokability.js";
@@ -18,11 +19,12 @@ import { issueTreeControlService } from "../issue-tree-control.js";
 import { isPublishedGitHubReviewCompletionContinuation, readPublishedGitHubReviewCompletionContinuation, resolveExternalChatResponseWaitAuthorization } from "./chat-attachment-reuse.js";
 import { getNativeReviewAssignment, readNativeReviewAssignmentContext } from "./native-review-participant.js";
 import { assertCurrentWakeCommentsRead, NATIVE_CURRENT_WAKE_COMMENTS_CHANGED_AFTER_READ, NATIVE_CURRENT_WAKE_COMMENTS_UNREAD, resolveCurrentWakeCommentsBinding } from "./current-wake-comments.js";
-import { and, eq, inArray, notInArray } from "drizzle-orm";
+import { and, desc, eq, inArray, notInArray } from "drizzle-orm";
 import {
   approvals,
   agents,
   heartbeatRuns,
+  heartbeatRunEvents,
   completionContracts,
   documentRevisions,
   documents,
@@ -74,7 +76,11 @@ function takeHandoffEvidenceCorrection(runId: string): boolean {
  * document, result, Reviewer wake or review cycle. Finalization stays
  * authoritative and still blocks a handoff it refuses.
  */
-async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string; issueId: string; runId: string },
+/** Audit event for a refused Reviewer handoff report. If the run later ends
+ * without a result, its terminal recovery action explains this refusal. */
+export const NATIVE_HANDOFF_EVIDENCE_REFUSED_EVENT = "native.handoff_evidence_refused";
+
+async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string; issueId: string; runId: string; agentId: string },
   contract: typeof completionContracts.$inferSelect, result: PrpStructuredRunResult) {
   const assessment = await classifyNativeEvidence({ db, ...binding, contract: record(contract.contractJson),
     result: result as unknown as Record<string, unknown> });
@@ -100,6 +106,15 @@ async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string;
     return exact ? [`replace ${JSON.stringify(ref)} with ${JSON.stringify(exact)}`] : [];
   });
   const current = [...canonical.values()];
+  const reasons = nativeEvidenceRejectionReasons(assessment);
+  // One audit event per refusal. It changes no task state, document, wake,
+  // run status or review cycle; it lets the board see why a run that then ends
+  // without resubmitting was stopped.
+  await appendHeartbeatRunEvent(db, { companyId: binding.companyId, runId: binding.runId, agentId: binding.agentId,
+    eventType: NATIVE_HANDOFF_EVIDENCE_REFUSED_EVENT, stream: "system", level: "warn",
+    message: "Completion report refused before Reviewer handoff: its evidence could not be verified.",
+    payload: { code: "review_handoff_evidence_refused", reasons: reasons.slice(0, 20), corrections: replacements.slice(0, 10),
+      currentRevisions: current.slice(0, 10) } });
   // Correction first: some provider drivers truncate tool errors (Codex keeps
   // 1,024 characters), so the fix must come before the reasons.
   throw new Error([
@@ -109,8 +124,30 @@ async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string;
     "Cite a task document saved in this run as document:<key>#revision:<revisionId>, using its current revision, in evidence[].ref, in completionClaim.criteria[].evidenceRefs for the criterion it supports, and as verification[].artifactRef for the passed check.",
     "Resubmit paperclip_finish with the corrected report in this turn; do not rewrite the document or repeat completed work.",
     "No Reviewer was started and no review cycle was used.",
-    `Reasons: ${nativeEvidenceRejectionReasons(assessment).join("; ") || "completion evidence incomplete"}.`,
+    `Reasons: ${reasons.join("; ") || "completion evidence incomplete"}.`,
   ].join(" ").slice(0, 4_000));
+}
+
+/** Board action for a run whose Reviewer handoff report was refused and that
+ * then exhausted its same-run recovery without resubmitting. Null when the run
+ * has no recorded refusal, so every other exhaustion keeps its own action. */
+export async function nativeHandoffRefusalRecoveryAction(db: Db, binding: { companyId: string; runId: string }) {
+  const [event] = await db.select({ payload: heartbeatRunEvents.payload }).from(heartbeatRunEvents)
+    .where(and(eq(heartbeatRunEvents.companyId, binding.companyId), eq(heartbeatRunEvents.runId, binding.runId),
+      eq(heartbeatRunEvents.eventType, NATIVE_HANDOFF_EVIDENCE_REFUSED_EVENT)))
+    .orderBy(desc(heartbeatRunEvents.seq)).limit(1);
+  if (!event) return null;
+  const payload = record(event.payload);
+  const list = (value: unknown) => Array.isArray(value) ? value.filter((entry): entry is string => typeof entry === "string") : [];
+  const corrections = list(payload.corrections), current = list(payload.currentRevisions), reasons = list(payload.reasons);
+  return [
+    "The Builder's done report was refused before Reviewer handoff because its evidence reference could not be verified, and the run ended without a corrected report.",
+    ...(corrections.length ? [`Corrections: ${corrections.join("; ")}.`]
+      : current.length ? [`Revisions saved by this run: ${current.join(", ")}.`] : []),
+    "The saved document is unchanged; no Reviewer was started and no review cycle was used.",
+    "To continue, explicitly retry the Builder so it resubmits paperclip_finish citing document:<key>#revision:<revisionId> in evidence[].ref, completionClaim.criteria[].evidenceRefs and verification[].artifactRef; automatic provider work is stopped.",
+    ...(reasons.length ? [`Reasons: ${reasons.join("; ")}.`] : []),
+  ].join(" ").slice(0, 2_000);
 }
 
 /** Read current constraints before accepting the report, not a premature status commit. */
@@ -240,7 +277,7 @@ export async function nativeCompletionFeedback(
     throw new Error("First-task proposal requires a persisted human decision before completing onboarding. The opening answer supplies scope, not approval. Present the proposal and keep this task in_review until the human accepts or rejects it; acknowledge a rejection without executing that work.");
   }
   if (result.reportedWorkDisposition === "done" && contract && nativeReviewHandoffCandidate(issue, run.agentId)) {
-    await assertReviewHandoffEvidence(db, { companyId: run.companyId, issueId: issue.id, runId }, contract, result);
+    await assertReviewHandoffEvidence(db, { companyId: run.companyId, issueId: issue.id, runId, agentId: run.agentId }, contract, result);
   }
   const continuation = run.contextSnapshot?.executionContinuation as { objective?: unknown } | undefined;
   const objective = typeof continuation?.objective === "string"
