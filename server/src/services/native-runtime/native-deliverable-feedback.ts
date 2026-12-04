@@ -103,7 +103,25 @@ export function explicitlyRequestsFileOutput(objective: string): boolean {
   let precedingFileOutput = false;
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const outputs = sentence.split(/(?:[;,]|\bbut\b)/iu).flatMap(clause => {
+    const clauses = sentence.split(/(?:[;,]|\bbut\b)/iu);
+    const separators = [...sentence.matchAll(/[;,]|\bbut\b/giu)].map(match => match[0]);
+    // "Do not retry, create substitute files, or dispatch" is one negated
+    // list. The leading negation covers each comma item of a series that ends
+    // in "or"/"nor". A series ending in "and", a semicolon, "but" or "instead"
+    // starts separate instructions, so their file requests still count.
+    const negatedListItems = new Set<number>();
+    for (let start = 0; start < clauses.length; start += 1) {
+      let end = start;
+      while (end < separators.length && separators[end] === ",") end += 1;
+      if (end > start && /\b(?:do not|don['’]t|never|no need to)\s+[\p{L}]/iu.test(clauses[start])
+        && /^\s*(?:or|nor)\b/iu.test(clauses[end])
+        && !clauses.slice(start, end + 1).some(clause => /\b(?:instead|then|also)\b/iu.test(clause))) {
+        for (let item = start + 1; item <= end; item += 1) negatedListItems.add(item);
+      }
+      start = end;
+    }
+    const outputs = clauses.flatMap((clause, clauseIndex) => {
+      if (negatedListItems.has(clauseIndex)) return [];
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
@@ -132,7 +150,11 @@ export function explicitlyRequestsFileOutput(objective: string): boolean {
           const suffix = output.slice(match.index + match[0].length);
           // "Create no files" is a prohibition, even though it contains a creation
           // verb. Negate this object only; another explicit output can still count.
-          if (/\b(?:no|zero|without(?:\s+(?:any|a|an))?)\s+(?:(?:new|temporary|downloadable|attached|additional)\s+)*$/iu.test(prefix)) return false;
+          // Up to three descriptive words may sit between "no" and the object
+          // ("Save no substitute file", CAR-77). Determiners, prepositions and
+          // quantity or timing idioms ("no more than", "without delay the")
+          // end the phrase, so the object stays requested.
+          if (/\b(?:no|zero|without(?:\s+(?:any|a|an))?)\s+(?:(?!(?:the|a|an|this|that|these|those|my|your|our|their|its|his|her|more|less|fewer|later|earlier|sooner|delay|matter|doubt|exception|fail|than|of|to|for|from|in|on|at|by|with|as|into|and|or|but)\b)[\p{L}][\p{L}\p{N}_-]*\s+){0,3}$/iu.test(prefix)) return false;
           // "Write a summary of this PDF" names input, not a requested file.
           // Explicit export destinations still count after such input references.
           const json = /\.json$/iu.test(match[0]);

@@ -1943,6 +1943,183 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       expect(added(runsBefore,await c.runs())).toMatchObject([{agentId:f.builder.id,retryOfRunId:c.runId}]);
       expect(await f.read()).toMatchObject({status:"in_progress"});
     }),60000);
+
+    // CAR-81: the Builder saves a document with the real write_document tool and
+    // submits paperclip_finish through the server's completion feedback (the
+    // entry every native driver calls before accepting a report). Only the
+    // provider is simulated; the result is then finalized and queue-admitted.
+    // CAR-81's actual verification text, so the refusal has its real length.
+    const CAR81_CHECK="read_document(smoke-result): verify exact key, title, body, no terminal newline, and revision against same-run write receipt";
+    async function submittingBuilder(base:BuilderBase) {
+      const f=base, runId=randomUUID(), contractId=randomUUID();
+      const { nativeSha256 }=await import("../services/native-runtime/canonical.js");
+      const prior=await f.read(), contractRevision=String(prior.statusVersion+1);
+      const contractJson={revision:contractRevision,objective:"Save the smoke result",criteria:[{id:"objective",requirement:"Save the exact smoke-result revision and cite it as evidence"}]};
+      const contractSha=nativeSha256(contractJson);
+      await db.insert(completionContracts).values({id:contractId,companyId:f.company.id,issueId:f.issue.id,revision:prior.statusVersion+1,schemaVersion:"paperclip.completion-contract.v1",policyVersion:"phase6-v13",risk:"standard",completionAuthority:"server_arbiter",incompleteCriteriaPolicy:"preserve_non_terminal",contractJson,canonicalSha256:contractSha,createdByActorType:"system",createdByActorId:"car81-submission-fixture"});
+      await db.insert(heartbeatRuns).values({id:runId,companyId:f.company.id,agentId:f.builder.id,issueId:f.issue.id,scopeKind:"issue",responsibleUserId:f.userId,contextSnapshot:{issueId:f.issue.id},
+        runtimeMode:"native",nativeIssueId:f.issue.id,status:"running",startedAt:new Date(),completionContractId:contractId,completionContractSha256:contractSha});
+      if(f.execution) {
+        const execution=structuredClone(f.execution); execution.binding.runId=runId;
+        await db.update(heartbeatRuns).set({runnerProfileJson:{nativeExecutionInput:execution}}).where(eq(heartbeatRuns.id,runId));
+      }
+      await db.update(issues).set({executionRunId:runId,checkoutRunId:runId}).where(eq(issues.id,f.issue.id));
+      const workspaceRoot=await fs.mkdtemp(path.join(process.env.TMPDIR!,"car81-workspace-"));
+      const {PaperclipRunnerToolAuthority}=await import("../services/native-runtime/paperclip-runner-tool-authority.js");
+      const authority=new PaperclipRunnerToolAuthority(db as never,{companyId:f.company.id,agentId:f.builder.id,issueId:f.issue.id,runId,workspaceRoot,executionTargetKind:"local"} as never);
+      const saved=await authority.execute({tool:"write_document",callId:"call-smoke-result",arguments:{key:"smoke-result",title:"Smoke result",body:"# Smoke result\n\nok\n",baseRevisionId:null,idempotencyKey:"smoke-result-v1"}}) as {document:{id:string;latestRevisionId:string};evidenceRef:string};
+      const revisionId=saved.document.latestRevisionId;
+      const report=(ref:string)=>({reportedWorkDisposition:"done",summary:"Saved the smoke result.",attentionRequests:[],evidence:[{ref}],
+        artifacts:[{kind:"issue_document_revision",ref}],
+        completionClaim:{contractRevision,objectiveSatisfied:true,criteria:[{criterionId:"objective",status:"satisfied",evidenceRefs:[ref]}],remainingWork:[]},
+        verification:[{status:"passed",commandOrCheck:CAR81_CHECK,artifactRef:ref}]});
+      const {nativeCompletionFeedback}=await import("../services/native-runtime/native-completion-feedback.js");
+      const submit=(ref:string)=>nativeCompletionFeedback(db as never,runId,report(ref) as never);
+      // The accepted report becomes the run's result, as the driver commits it.
+      const settle=async(ref:string)=>{
+        const resultId=randomUUID();
+        const resultJson={result:report(ref),terminal:{runTerminalState:"succeeded",turnTerminalState:"completed"}};
+        await db.update(heartbeatRuns).set({status:"succeeded",finishedAt:new Date()}).where(eq(heartbeatRuns.id,runId));
+        await db.insert(nativeRunResults).values({id:resultId,companyId:f.company.id,issueId:f.issue.id,runId,completionContractId:contractId,serverFingerprint:nativeSha256(resultJson),schemaStatus:"accepted",resultJson,canonicalSha256:nativeSha256(resultJson)});
+        await db.insert(nativeRunFinalizations).values({runId,companyId:f.company.id,issueId:f.issue.id,phase:"assessing",resultId});
+      };
+      const { finalizeNativeRun }=await import("../services/native-runtime/native-run-finalizer.js");
+      const { heartbeatService }=await import("../services/heartbeat.js");
+      const finalize=()=>finalizeNativeRun({db,runId,workspaceFinalizeStatus:"succeeded",projectRunStatus:true,skipExternalConversationSettlement:true,skipExternalAgentSettlement:true});
+      const deliver=()=>heartbeatService(db).dispatchPendingNativeStatusWakeups({companyId:f.company.id});
+      const wakes=()=>db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.companyId,f.company.id)).orderBy(agentWakeupRequests.requestedAt);
+      const runs=()=>db.select().from(heartbeatRuns).where(eq(heartbeatRuns.companyId,f.company.id)).orderBy(heartbeatRuns.createdAt);
+      const revisions=()=>db.select().from(documentRevisions).where(eq(documentRevisions.documentId,saved.document.id));
+      const decisions=()=>db.select().from(statusDecisions).where(eq(statusDecisions.issueId,f.issue.id));
+      const snapshot=async()=>({wakes:(await wakes()).length,runs:(await runs()).map(run=>[run.id,run.status]),revisions:(await revisions()).map(row=>row.id),
+        decisions:(await decisions()).length,results:(await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId,runId))).length,
+        issue:await f.read(),admissions:((await f.ledger())?.admissions ?? []).length});
+      return {f,runId,saved,revisionId,submit,settle,finalize,deliver,wakes,runs,revisions,snapshot};
+    }
+
+    it("CAR-81: write_document returns the exact evidence reference, and a bare revision ID is refused in the same run with that correction and nothing written", () => withoutRunStart(async () => {
+      const c=await submittingBuilder(await reviewBase());
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      expect(c.saved.evidenceRef).toBe(canonical);
+      const before=await c.snapshot();
+      const refusal=await c.submit(c.revisionId).then(()=>null,(error:Error)=>error.message);
+      expect(refusal).toContain("Completion report not accepted yet");
+      expect(refusal).toContain(`evidence ${c.revisionId}: unsupported_evidence_reference`);
+      expect(refusal).toContain(`replace "${c.revisionId}" with "${canonical}"`);
+      for(const field of ["evidence[].ref","completionClaim.criteria[].evidenceRefs","verification[].artifactRef"]) expect(refusal).toContain(field);
+      expect(refusal).toContain("No Reviewer was started and no review cycle was used.");
+      // The Codex driver keeps the first 1,024 characters of a tool error; the fix must be inside them.
+      const delivered=refusal!.slice(0,1024);
+      expect(delivered).toContain(`replace "${c.revisionId}" with "${canonical}"`);
+      for(const field of ["evidence[].ref","completionClaim.criteria[].evidenceRefs","verification[].artifactRef"]) expect(delivered).toContain(field);
+      // A bare ID that is not this run's current revision gets the format only.
+      const unknown=await c.submit(randomUUID()).then(()=>null,(error:Error)=>error.message);
+      expect(unknown).not.toContain("Corrections:");
+      expect(unknown).toContain(`Current revisions saved by this run: ${canonical}.`);
+      // Refusals write nothing: no result, decision, wake, run, cycle or document revision.
+      expect(await c.snapshot()).toEqual(before);
+    }),60000);
+
+    it("CAR-81: a failed refusal audit write still delivers the exact correction to the Builder", () => withoutRunStart(async () => {
+      const c=await submittingBuilder(await reviewBase());
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      const events=await import("../services/heartbeat-run-events.js");
+      const append=vi.spyOn(events,"appendHeartbeatRunEvent").mockRejectedValueOnce(new Error("canceling statement due to lock timeout"));
+      try {
+        const refusal=await c.submit(c.revisionId).then(()=>null,(error:Error)=>error.message);
+        expect(append).toHaveBeenCalledOnce();
+        expect(refusal).toContain("Completion report not accepted yet");
+        expect(refusal).toContain(`replace "${c.revisionId}" with "${canonical}"`);
+        expect(refusal).not.toContain("lock timeout");
+      } finally { append.mockRestore(); }
+      const refused=await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId,c.runId),eq(heartbeatRunEvents.eventType,"native.handoff_evidence_refused")));
+      expect(refused).toEqual([]);
+      // The next refusal records normally.
+      await expect(c.submit(c.revisionId)).rejects.toThrow(canonical);
+      expect(await db.select().from(heartbeatRunEvents).where(and(eq(heartbeatRunEvents.runId,c.runId),eq(heartbeatRunEvents.eventType,"native.handoff_evidence_refused")))).toHaveLength(1);
+    }),60000);
+
+    it("CAR-81: the corrected report hands the exact saved revision to one independent Reviewer, whose approval still waits for the human", () => withoutRunStart(async () => {
+      const c=await submittingBuilder(await reviewBase());
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      await expect(c.submit(c.revisionId)).rejects.toThrow(canonical);
+      expect(typeof await c.submit(canonical)).toBe("string");
+      await c.settle(canonical);
+      const wakesBefore=await c.wakes(), runsBefore=await c.runs();
+      expect(await c.finalize()).toMatchObject({phase:"committed"});
+      expect(await c.f.read()).toMatchObject({status:"in_review",assigneeAgentId:c.f.reviewer.id,executionState:{status:"pending",currentStageType:"review"}});
+      for(let i=0;i<3;i++){ await c.finalize(); await c.deliver(); }
+      const wakes=added(wakesBefore,await c.wakes()), runs=added(runsBefore,await c.runs());
+      expect(wakes.filter(wake=>wake.requestedByActorId==="native-status-committer")).toMatchObject([{agentId:c.f.reviewer.id,reason:"execution_review_requested"}]);
+      expect(wakes.filter(wake=>wake.agentId===c.f.builder.id)).toEqual([]);
+      expect(runs).toHaveLength(1);
+      expect(runs[0]).toMatchObject({agentId:c.f.reviewer.id,status:"queued"});
+      expect((await c.f.ledger()).admissions).toHaveLength(1);
+      // The admission pins the accepted result, which cites the exact revision.
+      const [pinned]=await db.select().from(nativeRunResults).where(eq(nativeRunResults.runId,c.runId));
+      expect((await c.f.ledger()).admissions[0].candidateId).toBe(`native-result:${pinned.id}:${pinned.canonicalSha256}`);
+      expect((pinned.resultJson as any).result).toMatchObject({evidence:[{ref:canonical}],completionClaim:{criteria:[{evidenceRefs:[canonical]}]},verification:[{artifactRef:canonical}]});
+      const [assessment]=await db.select().from(workAssessments).where(eq(workAssessments.runId,c.runId));
+      expect(assessment.assessmentJson).toMatchObject({acceptedEvidenceRefs:[canonical],verificationPassed:true});
+      expect((await c.revisions()).map(row=>row.id)).toEqual([c.revisionId]);
+      await approveOrReturn({f:c.f,deliver:c.deliver} as never,runs[0],"approved");
+      const approved=await c.f.read();
+      expect(approved).toMatchObject({status:"in_review",assigneeAgentId:null,assigneeUserId:c.f.userId,executionState:{currentStageType:"approval"}});
+      await c.deliver();
+      expect(added(runsBefore,await c.runs())).toHaveLength(1);
+    }),60000);
+
+    it("CAR-81: an uncorrected bad report is refused twice, then reaches finalization's board blocker with no Reviewer, second Builder, rewrite or cycle", () => withoutRunStart(async () => {
+      const c=await submittingBuilder(await reviewBase());
+      const before=await c.snapshot();
+      await expect(c.submit(c.revisionId)).rejects.toThrow("Completion report not accepted yet");
+      await expect(c.submit(c.revisionId)).rejects.toThrow("Completion report not accepted yet");
+      // Bounded: the next submission is accepted so finalization stays authoritative.
+      expect(typeof await c.submit(c.revisionId)).toBe("string");
+      expect(await c.snapshot()).toEqual(before);
+      await c.settle(c.revisionId);
+      const wakesBefore=await c.wakes(), runsBefore=await c.runs();
+      const committed=await c.finalize();
+      const [decision]=await db.select().from(statusDecisions).where(eq(statusDecisions.id,committed.decisionId!));
+      expect(decision).toMatchObject({reasonCode:"review_handoff_evidence_rejected",toStatus:"blocked"});
+      for(let i=0;i<3;i++){ await c.finalize(); await c.deliver(); }
+      expect(added(wakesBefore,await c.wakes())).toEqual([]);
+      expect(added(runsBefore,await c.runs())).toEqual([]);
+      expect(await c.f.read()).toMatchObject({status:"blocked",unblockDescriptor:{owner:"board"},executionRunId:null});
+      expect((await c.f.ledger())?.admissions ?? []).toHaveLength(0);
+      expect((await c.revisions()).map(row=>row.id)).toEqual([c.revisionId]);
+    }),60000);
+
+    it("CAR-77: a brief that forbids a substitute file needs no attachment, and the saved document hands off to one Reviewer", () => withoutRunStart(async () => {
+      const base=await reviewBase();
+      await db.update(issues).set({description:"In its single authorized Builder run, save the first `smoke-result` revision on that same execution issue. Read it back and verify the exact key, title, body, immutable revision ID and originating Builder run. Save no substitute file or deliverable-only evidence."}).where(eq(issues.id,base.issue.id));
+      const c=await submittingBuilder(base);
+      const canonical=`document:smoke-result#revision:${c.revisionId}`;
+      expect(typeof await c.submit(canonical)).toBe("string");
+      await c.settle(canonical);
+      const runsBefore=await c.runs();
+      expect(await c.finalize()).toMatchObject({phase:"committed"});
+      await c.deliver(); await c.deliver();
+      expect(await c.f.read()).toMatchObject({status:"in_review",assigneeAgentId:c.f.reviewer.id});
+      expect(added(runsBefore,await c.runs())).toMatchObject([{agentId:c.f.reviewer.id,status:"queued"}]);
+      expect((await c.f.ledger()).admissions).toHaveLength(1);
+    }),60000);
+
+    it("CAR-77: a mixed instruction that still asks for a PDF still requires the attachment", () => withoutRunStart(async () => {
+      const base=await reviewBase();
+      await db.update(issues).set({description:"Save no local file, but attach the requested PDF."}).where(eq(issues.id,base.issue.id));
+      const c=await submittingBuilder(base);
+      const before=await c.snapshot();
+      await expect(c.submit(`document:smoke-result#revision:${c.revisionId}`)).rejects.toThrow("requested file has no accessible delivery evidence");
+      expect(await c.snapshot()).toEqual(before);
+    }),60000);
+
+    it("CAR-81: without a configured review handoff, submission keeps its previous acceptance of the report", () => withoutRunStart(async () => {
+      const f=await seed();
+      await db.update(issues).set({executionPolicy:null}).where(eq(issues.id,f.issue.id));
+      const c=await submittingBuilder(f);
+      expect(typeof await c.submit(c.revisionId)).toBe("string");
+    }),60000);
   });
   it("native status committer admits accepted Builder completion, durably wakes selected Reviewer once and replays without another cycle", async () => {
     const {f,runId,resultId,nativeSha256,resultJson,commitNativeStatusDecision,input}=await nativeCandidate();

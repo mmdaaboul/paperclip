@@ -122,7 +122,7 @@ import { createArtifactInstaller } from "./artifact-transfer.js";
 import { imageGenerationBindingForRun } from "./generate-image-tool.js";
 import { readVerifiedRemoteWorkspaceFile } from "./remote-deliverable-file.js";
 import { copyBackCodexAuth } from "@paperclipai/adapter-codex-local/server";
-import { nativeCompletionFeedback } from "./native-completion-feedback.js";
+import { nativeCompletionFeedback, nativeHandoffRefusalRecoveryAction } from "./native-completion-feedback.js";
 import { hasAcknowledgedNativeReassignmentStopIntent, hasAcknowledgedNativeStopIntent, hasAcknowledgedNativeRunStopReceipt } from "../acknowledged-native-stop.js";
 import { stoppedCodexTurnIsTextOnly } from "./stopped-codex-turn.js";
 import { prepareVerifiedRemoteProviderPack, useVerifiedPreinstalledRemoteProviderPack, shouldUseBundledAcpxImageAssets } from "./remote-provider-pack.js";
@@ -12156,6 +12156,12 @@ async function executePaperclipNativeSessionAttempt(
         agentId: input.execution.binding.agentId,
       });
       const { exhausted } = recoveryProjection;
+      // A run that exhausted same-run recovery after its Reviewer handoff report
+      // was refused gets that refusal as its board action, not a provider one.
+      const handoffRefusalAction = exhausted && error instanceof Error
+        && error.message === "native_finalization_missing: session returned no semantic result"
+        ? await nativeHandoffRefusalRecoveryAction(input.db, input.execution.binding).catch(() => null)
+        : null;
       const integrityFailure =
         sourceFailureCode === "native_event_replay_conflict";
       const message = redactIdentityText(
@@ -12247,7 +12253,7 @@ async function executePaperclipNativeSessionAttempt(
                             : startupRetryExhausted
                               ? startupExhaustedAction ?? nativeStartupRetryExhaustedAction(attempt, providerCooldownAt)
                             : exhausted
-                              ? "Inspect the persisted native session after its bounded resume budget was exhausted."
+                              ? handoffRefusalAction ?? "Inspect the persisted native session after its bounded resume budget was exhausted."
                               : recoveryEvidence.recoveryMode ===
                                   "bootstrap_retry"
                                 ? `Retry provider bootstrap on this same run${nativeStartupRetryWait(providerCooldownAt)}; durable evidence proves no provider session or provider event was created.`
@@ -12480,6 +12486,7 @@ async function executePaperclipNativeSessionAttempt(
             sourceFailureCode,
             ...(remoteRunnerRecovery ? { remoteRunnerRecovery } : {}),
             recoveryDisposition: failureCode,
+            ...(handoffRefusalAction ? { handoffEvidenceRefused: true } : {}),
             recoveryMode: recoveryEvidence.recoveryMode,
             providerSessionEstablished:
               recoveryEvidence.providerSessionEstablished,
@@ -12513,7 +12520,7 @@ async function executePaperclipNativeSessionAttempt(
                         : startupRetryExhausted
                           ? startupExhaustedAction ?? nativeStartupRetryExhaustedAction(attempt, providerCooldownAt)
                         : exhausted
-                          ? "Inspect the provider trace and explicitly choose a replacement run or provider configuration; automatic provider work is stopped."
+                          ? handoffRefusalAction ?? "Inspect the provider trace and explicitly choose a replacement run or provider configuration; automatic provider work is stopped."
                           : recoveryEvidence.recoveryMode === "bootstrap_retry"
                             ? `Retry bootstrap on the same run${nativeStartupRetryWait(providerCooldownAt)} without manufacturing a provider checkpoint.`
                             : "Resume the exact persisted native session on the same heartbeat run.",
