@@ -10,7 +10,7 @@ import { resolvePaperclipInstanceRoot } from "../../home-paths.js";
 import { forbidden } from "../../errors.js";
 import { authorizationService } from "../authorization.js";
 import { referenceFolderAdmissionSchema } from "../agent-reference-folder-admission.js";
-import { assertReferenceFolderProvider, referenceFolderProtectedPaths } from "../agent-reference-folder-paths.js";
+import { assertReviewerWorkspaceProvider, referenceFolderProtectedPaths } from "../agent-reference-folder-paths.js";
 import { boundRunIssueId } from "../run-task-binding.js";
 import { resolveCoreTrustPreset } from "../trust-preset-resolver.js";
 import { createWorkspaceAccessSnapshot, parseWorkspaceAccessSnapshot, resolveCodexWorkspaceAccessPolicy, type WorkspaceAccessSnapshot } from "../../vendor/paperclip-runner/index.js";
@@ -95,7 +95,7 @@ export async function prepareNativeReviewerWorkspaceAdmission(db: Db, input: {
       || !role?.enabled || role.revision !== initialRole.revision || !role.updatedByUserId) throw forbidden("Reviewer run/assignment/policy is no longer current");
     const scopes = role.scopes.map(scope => agentReviewerScopeSchema.parse(scope));
     if (!scopes.some(scope => scope.projectId === binding.projectId)) throw forbidden("This project is outside the operator-owned Reviewer policy");
-    assertReferenceFolderProvider(agent, input.executionDriver);
+    const reviewerProvider = assertReviewerWorkspaceProvider(agent, input.executionDriver);
     const trust = resolveCoreTrustPreset({ companyId: binding.companyId, agent, project, issue,
       run: { companyId: run.companyId, executionPolicy: run.contextSnapshot?.executionPolicy } });
     if (trust.kind !== "standard") throw forbidden("Native low-trust/delegated requirements cannot be replaced by the local Reviewer policy");
@@ -116,6 +116,8 @@ export async function prepareNativeReviewerWorkspaceAdmission(db: Db, input: {
     const reference = referenceFolderAdmissionSchema.parse(profile.referenceFolderAdmission);
     if (reference.binding.companyId !== binding.companyId || reference.binding.agentId !== binding.agentId || reference.binding.runId !== binding.runId
       || reference.binding.projectId !== binding.projectId || reference.binding.workspaceId !== binding.workspaceId || reference.workspaceDirectory !== input.workspaceDirectory) throw forbidden("Prepare the matching native reference admission before Reviewer admission");
+    // The Claude tool sandbox mounts only the candidate; reference folders stay Codex-only.
+    if (reviewerProvider === "acpx_claude" && reference.paths.length > 0) throw forbidden("Reference folders currently require an isolated local Codex Reviewer");
     if (Object.hasOwn(profile, "reviewerPolicy")) {
       const previous = parseReviewerWorkspaceAdmission(profile.reviewerPolicy);
       if (!same(previous.binding, binding) || previous.revision !== role.revision || previous.workspaceAccess.policy.workspaceDirectory !== input.workspaceDirectory

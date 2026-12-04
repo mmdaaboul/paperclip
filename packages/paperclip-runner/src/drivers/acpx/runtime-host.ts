@@ -72,6 +72,11 @@ import {
   type AcpxProviderRuntimePolicy,
 } from "./runtime-sandbox.js";
 import type { AcpxExpectedSessionIdentity } from "./sidecar-protocol.js";
+import {
+  CLAUDE_TOOL_SANDBOX_ENV,
+  prepareClaudeToolSandbox,
+  protectedReviewerAdmissionPresent,
+} from "./claude-tool-sandbox.js";
 
 export const ACPX_TURN_CANCELLATION_SHUTDOWN_BOUND_MS = 2_000;
 const RUNTIME_ADMISSION_VERIFICATION_TIMEOUT_MS = 8_000;
@@ -234,6 +239,7 @@ export interface AcpxRuntimeHostDependencies {
   openRuntime(options: AcpxRuntimePortOpenOptions): Promise<AcpxRuntimePort>;
   /** Internal test seam for deterministic sandbox-admission scheduling. */
   prepareSandbox?: typeof prepareAcpxRuntimeSandbox;
+  prepareClaudeToolSandbox?: typeof prepareClaudeToolSandbox;
   /** Internal test seam for the post-handshake admission deadline. */
   admissionVerificationTimeoutMs?: number;
   /** Internal test seam for failed-admission cleanup. */
@@ -366,6 +372,13 @@ export class AcpxRuntimeHost {
     }
     const preconfigured = usesPreconfiguredHome(options.environment);
     const preparedHome = preparedHarnessHome(options.environment, options.agent);
+    // An admitted protected stage Reviewer on Claude must run its tools in the
+    // read-only tool sandbox. There is no unsandboxed fallback.
+    const claudeProtectedReviewer = options.agent === "claude"
+      && await protectedReviewerAdmissionPresent(options.runtimeContext);
+    if (claudeProtectedReviewer && (preconfigured || preparedHome)) {
+      throw new Error("claude_reviewer_tool_sandbox_requires_isolated_home");
+    }
     if (preconfigured && options.permissionMode !== "approve-all") {
       throw new Error("preconfigured home currently requires ACPX approve-all; local permission rules still apply");
     }
@@ -487,6 +500,7 @@ export class AcpxRuntimeHost {
             agent: options.agent,
             environment: options.environment,
             tools: options.semanticTools?.tools,
+            ...(claudeProtectedReviewer ? { claudeProtectedReviewer: true } : {}),
             ...(options.providerPolicy === undefined ? {} : { providerPolicy: {
               ...options.providerPolicy,
               systemInstructions: boundedInstructions(options.systemInstructions),
@@ -625,6 +639,25 @@ export class AcpxRuntimeHost {
         );
         options.signal?.throwIfAborted();
       }
+      if (options.agent === "claude") {
+        // Only this host computes the plan; a configured variable of the same
+        // name is never forwarded.
+        const { [CLAUDE_TOOL_SANDBOX_ENV]: _configured, ...unsandboxed } = launchEnvironment;
+        launchEnvironment = Object.freeze(claudeProtectedReviewer ? {
+          ...unsandboxed,
+          [CLAUDE_TOOL_SANDBOX_ENV]: JSON.stringify(await (dependencies.prepareClaudeToolSandbox ?? prepareClaudeToolSandbox)({
+            workspacePath: binding.workspacePath,
+            sandboxRoot: sandbox.root,
+            homeDirectory: sandbox.homeDirectory,
+            configDirectory: sandbox.configDirectory,
+            dataDirectory: sandbox.dataDirectory,
+            cacheDirectory: sandbox.cacheDirectory,
+            agentHomeDirectory: sandbox.agentHomeDirectory,
+            runtimeContext: options.runtimeContext,
+          })),
+        } : unsandboxed);
+        options.signal?.throwIfAborted();
+      }
       admissionStage = "command";
       command = await acquireAbortableAdmissionResource({
         signal: options.signal,
@@ -696,7 +729,7 @@ export class AcpxRuntimeHost {
               : { assertWorkspaceHeld: () => { options.assertWorkspaceHeld?.(); agentFiles?.assertHeld(); } }),
             ...(options.signal === undefined ? {} : { signal: options.signal }),
             mcpServers: [
-              ...(options.providerPolicy?.readOnly ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root)),
+              ...(options.providerPolicy?.readOnly || claudeProtectedReviewer ? [] : prepareStdioMcpBindings(options.environment ?? {}, sandbox.root)),
               ...(toolBridge ? [{ name: preconfigured ? `paperclip_runner_${binding.profileSessionKey.slice(-16)}` : "paperclip", url: toolBridge.url,
                 bearerToken: toolBridge.secret, runnerOwned: true }] : []),
               // This is Paperclip's authenticated gateway, not a direct upstream

@@ -16769,7 +16769,10 @@ async function createRunnerdBackendWithinSessionClaim(
     ),
     codexTransportFactory: (recoveryContext) => {
       const bundle = createRunnerdCodexTransport({
-        workspaceAccess: input.workspaceAccess?.policy,
+        // Codex enforces this policy in its own permission profile. A Claude
+        // Reviewer is confined by the runner's tool sandbox, which the
+        // admission file in its immutable instruction bundle makes mandatory.
+        workspaceAccess: input.execution.provider.kind === "codex" ? input.workspaceAccess?.policy : undefined,
         ...(input.recoveryPurpose === "stop_cleanup" ? { recoveryPurpose: "stop_cleanup" as const } : {}),
         measureOperation: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? measureRunnerOperation : undefined,
         recordTimingReceipt: process.env.OTEL_EXPORTER_OTLP_ENDPOINT?.trim() ? recordRunnerTimingReceipt : undefined,

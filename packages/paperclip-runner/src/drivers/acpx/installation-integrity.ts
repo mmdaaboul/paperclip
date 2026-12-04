@@ -32,6 +32,7 @@ import type { Readable, Writable } from "node:stream";
 
 import { assertAcpxProfileReleased, resolveQualifiedAcpxProfile, type QualifiedAcpxProfile } from "./qualified-profiles.js";
 import { resolveInstalledProviderAuthority } from "./installed-provider-authority.js";
+import { CLAUDE_TOOL_SANDBOX_BWRAP, CLAUDE_TOOL_SANDBOX_ENV, claudeToolSandboxLauncherScript } from "./claude-tool-sandbox.js";
 import {
   VERIFIED_RUNTIME_EXECUTABLE_ENV,
   verifiedRuntimeExecutableHandoff,
@@ -1929,6 +1930,25 @@ function snapshotBootstrap(format: AcpxCommandFormat, guarded = false): string {
     'if (providerRuntimeExecutableCount !== 0 && providerRuntimeExecutableCount !== 1) throw new Error("ACPX provider runtime executable count is invalid");',
     `const providerRuntimeExecutableFd = ${DEPENDENCY_ANCESTOR_FD_START} + dependencyAncestorCount;`,
     'if (providerRuntimeExecutableCount === 1) { if (providerRuntimeEnvironmentVariable !== "CODEX_PATH" && providerRuntimeEnvironmentVariable !== "CLAUDE_CODE_EXECUTABLE" && providerRuntimeEnvironmentVariable !== "PAPERCLIP_GROK_VERIFIED_EXECUTABLE") throw new Error("ACPX provider runtime environment target is invalid"); fs.fstatSync(providerRuntimeExecutableFd); process.env[providerRuntimeEnvironmentVariable] = privateSnapshot ? privateSnapshot.executable : "/proc/" + process.pid + "/fd/" + providerRuntimeExecutableFd; } else if (providerRuntimeEnvironmentVariable !== undefined) throw new Error("ACPX provider runtime environment target is unexpected");',
+    // A protected Claude Reviewer runs the verified Claude executable inside
+    // bubblewrap. The launcher is spawned by the SDK with stdio only, opens the
+    // verified descriptor through this process, and binds it read-only by
+    // descriptor; bubblewrap closes that descriptor before Claude starts.
+    `const claudeToolSandbox = process.env.${CLAUDE_TOOL_SANDBOX_ENV};`,
+    `delete process.env.${CLAUDE_TOOL_SANDBOX_ENV};`,
+    'if (claudeToolSandbox !== undefined) {',
+    '  if (process.platform !== "linux" || providerRuntimeExecutableCount !== 1 || providerRuntimeEnvironmentVariable !== "CLAUDE_CODE_EXECUTABLE" || privateSnapshot) throw new Error("Claude Reviewer tool sandbox is unavailable");',
+    `  const claudeToolSandboxLauncherScript = ${claudeToolSandboxLauncherScript.toString()};`,
+    '  let plan = null; try { plan = JSON.parse(claudeToolSandbox); } catch { plan = null; }',
+    `  const script = claudeToolSandboxLauncherScript(plan, "/proc/" + process.pid + "/fd/" + providerRuntimeExecutableFd, ${JSON.stringify(CLAUDE_TOOL_SANDBOX_BWRAP)});`,
+    `  const bubblewrap = fs.statSync(${JSON.stringify(CLAUDE_TOOL_SANDBOX_BWRAP)}); if (!bubblewrap.isFile() || (bubblewrap.mode & 0o111) === 0) throw new Error("Claude Reviewer tool sandbox is unavailable");`,
+    '  const directory = fs.lstatSync(plan.launcherDirectory); if (!directory.isDirectory() || directory.isSymbolicLink() || (directory.mode & 0o077) !== 0 || directory.uid !== process.getuid()) throw new Error("Claude Reviewer tool sandbox launcher directory is invalid");',
+    '  const launcher = join(plan.launcherDirectory, "claude-" + process.pid);',
+    '  try { fs.unlinkSync(launcher); } catch (error) { if (error.code !== "ENOENT") throw error; }',
+    '  const launcherFd = fs.openSync(launcher, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o700);',
+    '  try { fs.writeSync(launcherFd, script); fs.fsyncSync(launcherFd); fs.fchmodSync(launcherFd, 0o500); } finally { fs.closeSync(launcherFd); }',
+    '  process.env.CLAUDE_CODE_EXECUTABLE = launcher;',
+    '}',
     ...(guarded
       ? [
           `const guardianFd = ${DEPENDENCY_ANCESTOR_FD_START} + dependencyAncestorCount + providerRuntimeExecutableCount;`,
