@@ -100,15 +100,16 @@ async function assertReviewHandoffEvidence(db: Db, binding: { companyId: string;
     return exact ? [`replace ${JSON.stringify(ref)} with ${JSON.stringify(exact)}`] : [];
   });
   const current = [...canonical.values()];
+  // Correction first: some provider drivers truncate tool errors (Codex keeps
+  // 1,024 characters), so the fix must come before the reasons.
   throw new Error([
-    "Completion report not accepted yet: this done report hands the task to its Reviewer, and the server could not verify its evidence.",
-    `Reasons: ${nativeEvidenceRejectionReasons(assessment).join("; ") || "completion evidence incomplete"}.`,
-    "Cite a task document saved in this run as document:<key>#revision:<revisionId>, using its current revision.",
-    "Put that exact reference in evidence[].ref, in completionClaim.criteria[].evidenceRefs for the criterion it supports, and as verification[].artifactRef for the passed check.",
+    "Completion report not accepted yet: the server could not verify the evidence for this Reviewer handoff.",
     ...(replacements.length ? [`Corrections: ${replacements.join("; ")}.`]
       : current.length ? [`Current revisions saved by this run: ${current.join(", ")}.`] : []),
-    "Do not rewrite the document or repeat completed work. Resubmit paperclip_finish with the corrected report in this turn.",
+    "Cite a task document saved in this run as document:<key>#revision:<revisionId>, using its current revision, in evidence[].ref, in completionClaim.criteria[].evidenceRefs for the criterion it supports, and as verification[].artifactRef for the passed check.",
+    "Resubmit paperclip_finish with the corrected report in this turn; do not rewrite the document or repeat completed work.",
     "No Reviewer was started and no review cycle was used.",
+    `Reasons: ${nativeEvidenceRejectionReasons(assessment).join("; ") || "completion evidence incomplete"}.`,
   ].join(" ").slice(0, 4_000));
 }
 

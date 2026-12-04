@@ -1948,6 +1948,8 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
     // submits paperclip_finish through the server's completion feedback (the
     // entry every native driver calls before accepting a report). Only the
     // provider is simulated; the result is then finalized and queue-admitted.
+    // CAR-81's actual verification text, so the refusal has its real length.
+    const CAR81_CHECK="read_document(smoke-result): verify exact key, title, body, no terminal newline, and revision against same-run write receipt";
     async function submittingBuilder(base:BuilderBase) {
       const f=base, runId=randomUUID(), contractId=randomUUID();
       const { nativeSha256 }=await import("../services/native-runtime/canonical.js");
@@ -1970,7 +1972,7 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       const report=(ref:string)=>({reportedWorkDisposition:"done",summary:"Saved the smoke result.",attentionRequests:[],evidence:[{ref}],
         artifacts:[{kind:"issue_document_revision",ref}],
         completionClaim:{contractRevision,objectiveSatisfied:true,criteria:[{criterionId:"objective",status:"satisfied",evidenceRefs:[ref]}],remainingWork:[]},
-        verification:[{status:"passed",commandOrCheck:"Read back smoke-result",artifactRef:ref}]});
+        verification:[{status:"passed",commandOrCheck:CAR81_CHECK,artifactRef:ref}]});
       const {nativeCompletionFeedback}=await import("../services/native-runtime/native-completion-feedback.js");
       const submit=(ref:string)=>nativeCompletionFeedback(db as never,runId,report(ref) as never);
       // The accepted report becomes the run's result, as the driver commits it.
@@ -2006,6 +2008,10 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       expect(refusal).toContain(`replace "${c.revisionId}" with "${canonical}"`);
       for(const field of ["evidence[].ref","completionClaim.criteria[].evidenceRefs","verification[].artifactRef"]) expect(refusal).toContain(field);
       expect(refusal).toContain("No Reviewer was started and no review cycle was used.");
+      // The Codex driver keeps the first 1,024 characters of a tool error; the fix must be inside them.
+      const delivered=refusal!.slice(0,1024);
+      expect(delivered).toContain(`replace "${c.revisionId}" with "${canonical}"`);
+      for(const field of ["evidence[].ref","completionClaim.criteria[].evidenceRefs","verification[].artifactRef"]) expect(delivered).toContain(field);
       // A bare ID that is not this run's current revision gets the format only.
       const unknown=await c.submit(randomUUID()).then(()=>null,(error:Error)=>error.message);
       expect(unknown).not.toContain("Corrections:");
