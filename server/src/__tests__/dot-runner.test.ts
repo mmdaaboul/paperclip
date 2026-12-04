@@ -1611,6 +1611,63 @@ describe("durable Dot Runner integration", () => {
     } finally { await t.cleanup(); }
   }, 180000);
 
+  // CAR-82: the Dot's first lookup, search_api for the issue-creation route,
+  // completed on the server, then paperclip-runnerd exited with code 1 before
+  // the operation settled. One of the three results documents the email-inbox
+  // route, whose request schema has an `apiKey` property. The Runner redacts
+  // credential-named keys and refuses an event whose redaction changes an
+  // identity field (`schema`). Drive the exact production lookups, in order,
+  // through the real Runner and finish the run.
+  it("CAR-82: settles search_api results that document credential-named fields and keeps the Runner alive", async () => {
+    const t = await dotInstructionRun();
+    try {
+      const lookups = [
+        { limit: 3, query: "POST /api/companies/{companyId}/issues create issue idempotency parent assignee" },
+        { limit: 3, query: "GET /api/companies/{companyId}/issues list parentId issue search" },
+      ];
+      const receipts: Array<{ result: { results: Array<Record<string, any>> } }> = [];
+      for (const args of lookups) {
+        const id = randomUUID();
+        await t.f.broker.operation(t.f.principal, t.assignment.id, id, "tool", { name: "search_api", arguments: args });
+        await vi.waitFor(async () => {
+          if (t.session.error) throw t.session.error;
+          expect(await t.status(id)).toMatchObject({ status: "completed", isError: false });
+        }, { timeout: 15000, interval: 50 });
+        receipts.push((await t.status(id)) as (typeof receipts)[number]);
+      }
+      const [first, second] = receipts.map(receipt => receipt.result.results);
+      expect(first!.map(entry => entry.operationId)).toEqual(["POST /api/companies/{companyId}/issues",
+        "POST /api/companies/{companyId}/email/inboxes", "POST /api/companies/{companyId}/email/send"]);
+      // The Dot sees the Runner's redaction of the credential-named property only.
+      const inbox = first![1]!.requestBody.content["application/json"].schema.properties;
+      expect(inbox.apiKey).toBe("[REDACTED]");
+      expect(inbox.applicationId).toEqual({ type: "string", format: "uuid" });
+      expect(inbox.credentialConnectionId).toEqual({ type: "string", format: "uuid" });
+      // Each entry's route-policy `authorization` field is a credential-named key the
+      // Runner has always redacted (not under an identity field, so never refused).
+      // Nothing else in the issue-route entries changes.
+      const withoutPolicy = (entry: Record<string, any>) => { const { authorization, ...rest } = entry; expect(authorization).toBe("[REDACTED]"); return rest; };
+      expect(JSON.stringify(withoutPolicy(first![0]!))).not.toContain("[REDACTED]");
+      expect(second!.map(entry => entry.operationId)[0]).toBe("GET /api/companies/{companyId}/issues");
+      expect(JSON.stringify(withoutPolicy(second![0]!))).not.toContain("[REDACTED]");
+
+      const result = { reportedWorkDisposition: "completed", summary: "Looked up the issue routes.",
+        completionClaim: { contractRevision: t.execution.completionContract.contract.revision, objectiveSatisfied: true,
+          criteria: t.execution.completionContract.contract.criteria.map(c => ({ criterionId: c.id, status: "passed", evidenceRefs: [] })), remainingWork: [] },
+        evidence: [], verification: [{ commandOrCheck: "search_api", status: "pass" }] };
+      const completionId = randomUUID();
+      await t.f.broker.operation(t.f.principal, t.assignment.id, completionId, "tool", { name: "paperclip_finish", arguments: result });
+      await vi.waitFor(async () => expect(await t.status(completionId)).toMatchObject({ status: "completed", isError: false }), { timeout: 10000 });
+      await t.f.broker.operation(t.f.principal, t.assignment.id, randomUUID(), "finish", { result });
+      expect(await t.resultPromise).toMatchObject({ exitCode: 0 });
+      expect((await db.select().from(dotRunnerAssignments).where(eq(dotRunnerAssignments.id, t.assignment.id)))[0]).toMatchObject({ status: "settled" });
+    } catch (error) {
+      await Promise.race([t.resultPromise.catch(() => {}), new Promise(resolve => setTimeout(resolve, 2000))]);
+      if (t.session.error) throw Object.assign(new Error(`Dot session failed: ${t.session.error instanceof Error ? t.session.error.message : String(t.session.error)}`), { cause: error });
+      throw error;
+    } finally { await t.cleanup(); }
+  }, 180000);
+
   it("does not replay a committed Dot instruction write after the Runner disconnects", async () => {
     const t = await dotInstructionRun();
     // paperclip-runnerd carries its run ID on the command line.
