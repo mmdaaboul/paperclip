@@ -63,6 +63,12 @@ describe("explicit file output requirements", () => {
     "Provide no fewer than two CSV files.",
     "Send without delay the report.pdf.",
     "Export without the header row a CSV file.",
+    // Negated lists: only a comma series ending in "or"/"nor" carries the
+    // leading "do not". A later "but", "and", semicolon or plain request still counts.
+    "Do not retry, create substitute files, or dispatch, but attach the requested PDF.",
+    "Do not retry, create report.pdf, and attach it.",
+    "Do not retry; create report.pdf.",
+    "Attach the final report as a PDF.",
   ])("recognizes an explicit output request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(true);
   });
@@ -139,6 +145,10 @@ describe("explicit file output requirements", () => {
     "Save no local file.",
     "Create no substitute files.",
     "Export no duplicate CSV files.",
+    // A leading "Do not" covers every item of a comma list ending in "or"/"nor".
+    "Do not retry, create substitute files, or dispatch…",
+    "Do not retry, create substitute files, or dispatch another Builder.",
+    "Never retry, save a substitute file, nor attach a placeholder PDF.",
   ])("does not require a file for a text or source-review request: %s", objective => {
     expect(explicitlyRequestsFileOutput(objective)).toBe(false);
   });

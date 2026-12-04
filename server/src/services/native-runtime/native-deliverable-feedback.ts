@@ -103,7 +103,25 @@ export function explicitlyRequestsFileOutput(objective: string): boolean {
   let precedingFileOutput = false;
   return sentences.some((sentence, index) => {
     const file = /\b(?:files?|attachments?|downloads?|pdf|spreadsheets?|workbooks?|slide decks?|powerpoints?|docx|xlsx|csv)\b|\b[^\s/]+\.(?:md|txt|json|pdf|docx?|xlsx?|csv|pptx?|png|jpe?g|svg|zip)\b/giu;
-    const outputs = sentence.split(/(?:[;,]|\bbut\b)/iu).flatMap(clause => {
+    const clauses = sentence.split(/(?:[;,]|\bbut\b)/iu);
+    const separators = [...sentence.matchAll(/[;,]|\bbut\b/giu)].map(match => match[0]);
+    // "Do not retry, create substitute files, or dispatch" is one negated
+    // list. The leading negation covers each comma item of a series that ends
+    // in "or"/"nor". A series ending in "and", a semicolon, "but" or "instead"
+    // starts separate instructions, so their file requests still count.
+    const negatedListItems = new Set<number>();
+    for (let start = 0; start < clauses.length; start += 1) {
+      let end = start;
+      while (end < separators.length && separators[end] === ",") end += 1;
+      if (end > start && /\b(?:do not|don['’]t|never|no need to)\s+[\p{L}]/iu.test(clauses[start])
+        && /^\s*(?:or|nor)\b/iu.test(clauses[end])
+        && !clauses.slice(start, end + 1).some(clause => /\b(?:instead|then|also)\b/iu.test(clause))) {
+        for (let item = start + 1; item <= end; item += 1) negatedListItems.add(item);
+      }
+      start = end;
+    }
+    const outputs = clauses.flatMap((clause, clauseIndex) => {
+      if (negatedListItems.has(clauseIndex)) return [];
       const creates = [...clause.matchAll(/\b(?:create|make|write|save|export|attach|send|generate|produce|prepare|provide|give|return|build|publish)\b/giu)];
       return creates.flatMap((create, createIndex) => {
         const before = clause.slice(0, create.index);
