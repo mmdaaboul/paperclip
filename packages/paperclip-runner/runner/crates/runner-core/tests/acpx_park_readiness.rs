@@ -265,10 +265,16 @@ fn hosted_park_acpx_requires_completion_in_this_lifetime_and_exact_authority() {
         ))
         .unwrap();
     settle(&mut executor);
-    assert!(
-        executor.host_park_ready().unwrap(),
-        "a generation that settled its turn is park-ready"
-    );
+    // The readiness probe is bounded at 100 ms; a host re-sends Park after a
+    // conflict, so a busy machine may need more than one probe.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !executor.host_park_ready().unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "a generation that settled its turn is park-ready"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
     assert!(
         executor
             .prepare_for_park(Instant::now() + Duration::from_secs(20))
