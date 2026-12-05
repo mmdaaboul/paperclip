@@ -69,6 +69,7 @@ import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
+  issueReviewCycleBudgetSchema,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -90,6 +91,7 @@ import {
   issueApprovals,
   issueRecoveryActions,
   issueRelations,
+  issueReviewCycleBudgets,
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
@@ -173,6 +175,7 @@ import {
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
+  buildExecutionReviewParticipantBlockedNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
@@ -4081,6 +4084,63 @@ export function recoveryService(
     return scheduled ? "queued" : "skipped";
   }
 
+  // A reviewer that ended the current review cycle with a committed native
+  // `blocked` result has already answered: it named a blocker instead of a
+  // decision. Waking it again for the same stage repeats that review without
+  // new input (CAR-91), so the board decides the next step instead. The run
+  // must belong to the current stage and the latest review admission.
+  async function isCommittedBlockedReviewForCurrentStage(input: {
+    issue: RecoveryIssue;
+    run: NonNullable<LatestIssueRun>;
+    stageId: string | null | undefined;
+  }) {
+    if (input.run.status !== "succeeded" || !input.stageId) return false;
+    // The generic latest-run projection omits these fields; read only them.
+    const [run] = await db
+      .select({
+        finalizationPhase: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationPhase'`,
+        finalizationReasonCode: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationReasonCode'`,
+        disposition: sql<string | null>`${heartbeatRuns.resultJson}->'nativeResult'->>'reportedWorkDisposition'`,
+        stageId: sql<string | null>`${heartbeatRuns.contextSnapshot}->'executionStage'->>'stageId'`,
+        wakeRole: sql<string | null>`${heartbeatRuns.contextSnapshot}->'executionStage'->>'wakeRole'`,
+        admissionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'nativeStageAdmissionId'`,
+      })
+      .from(heartbeatRuns)
+      .where(and(
+        eq(heartbeatRuns.companyId, input.issue.companyId),
+        eq(heartbeatRuns.id, input.run.id),
+        eq(heartbeatRuns.status, "succeeded"),
+      ));
+    if (
+      !run ||
+      run.finalizationPhase !== "committed" ||
+      run.finalizationReasonCode !== "native_review_unresolved" ||
+      run.disposition !== "blocked" ||
+      run.stageId !== input.stageId ||
+      run.wakeRole !== "reviewer" ||
+      !run.admissionId
+    ) return false;
+    const [budget] = await db
+      .select({ ledger: issueReviewCycleBudgets.ledger })
+      .from(issueReviewCycleBudgets)
+      .where(and(
+        eq(issueReviewCycleBudgets.companyId, input.issue.companyId),
+        eq(issueReviewCycleBudgets.issueId, input.issue.id),
+      ));
+    const ledger = budget ? issueReviewCycleBudgetSchema.safeParse(budget.ledger) : null;
+    const admission = ledger?.success ? ledger.data.admissions.at(-1) : undefined;
+    if (!admission || run.admissionId !== admission.id) return false;
+    const [finalization] = await db
+      .select({ phase: nativeRunFinalizations.phase })
+      .from(nativeRunFinalizations)
+      .where(and(
+        eq(nativeRunFinalizations.companyId, input.issue.companyId),
+        eq(nativeRunFinalizations.issueId, input.issue.id),
+        eq(nativeRunFinalizations.runId, input.run.id),
+      ));
+    return finalization?.phase === "committed";
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
@@ -5356,6 +5416,29 @@ export function recoveryService(
               participantLatestRun,
               participantAdapterFailureClassification,
             );
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
+        if (
+          await isCommittedBlockedReviewForCurrentStage({
+            issue,
+            run: participantLatestRun,
+            stageId: pendingExecutionState.currentStageId,
+          })
+        ) {
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_review",
+            latestRun: participantLatestRun,
+            notice: buildExecutionReviewParticipantBlockedNoticeSeed(),
+            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+          });
+          if (updated) {
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {

@@ -95,6 +95,7 @@ import {
   issueTreeHolds,
   issueWorkProducts,
   issues,
+  issueReviewCycleBudgets,
   nativeRunFinalizations,
   nativeRunResults,
   plugins,
@@ -10554,6 +10555,93 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(
       retryRun?.contextSnapshot as Record<string, unknown>,
     ).not.toHaveProperty("modelProfile");
+  });
+
+  async function settleReviewerRunWithNativeResult(input: {
+    fixture: Awaited<ReturnType<typeof seedInReviewParticipantRunFixture>>;
+    disposition: "blocked" | "done";
+    staleAdmission?: boolean;
+  }) {
+    const { companyId, agentId, issueId, runId, wakeupRequestId, stageId } = input.fixture;
+    const finishedAt = new Date("2026-03-19T00:05:00.000Z");
+    const admission = {
+      id: randomUUID(), companyId, issueId, builderAgentId: randomUUID(), builderRunId: randomUUID(),
+      candidateId: "candidate-1", kind: "normal" as const, scopeId: null, admittedAt: "2026-03-18T23:55:00.000Z",
+    };
+    await db.insert(issueReviewCycleBudgets).values({
+      issueId, companyId,
+      ledger: { schemaVersion: 1, companyId, issueId, initialAllowance: 5, admissions: [admission], allowances: [] },
+    });
+    await db.update(heartbeatRuns).set({
+      status: "succeeded",
+      issueId,
+      runtimeMode: "native",
+      nativeIssueId: issueId,
+      contextSnapshot: {
+        issueId, taskId: issueId, wakeReason: "execution_review_requested",
+        nativeStageAdmissionId: input.staleAdmission ? randomUUID() : admission.id,
+        executionStage: { stageId, wakeRole: "reviewer", stageType: "review", currentParticipant: { type: "agent", agentId, userId: null } },
+      },
+      resultJson: {
+        finalizationPhase: "committed",
+        finalizationReasonCode: "native_review_unresolved",
+        nativeResult: { schema: "paperclip.run_result.v1", reportedWorkDisposition: input.disposition },
+      },
+      startedAt: new Date("2026-03-19T00:00:00.000Z"),
+      finishedAt,
+      updatedAt: finishedAt,
+    }).where(eq(heartbeatRuns.id, runId));
+    await db.insert(nativeRunFinalizations).values({ runId, companyId, issueId, phase: "committed" });
+    await db.update(agentWakeupRequests).set({ status: "completed", finishedAt, updatedAt: finishedAt })
+      .where(eq(agentWakeupRequests.id, wakeupRequestId));
+  }
+
+  it.each([
+    ["an invokable reviewer", "idle"],
+    ["a paused reviewer", "paused"],
+  ] as const)("escalates a committed blocked review of the current cycle once instead of waking %s again", async (_label, agentStatus) => {
+    const fixture = await seedInReviewParticipantRunFixture();
+    await settleReviewerRunWithNativeResult({ fixture, disposition: "blocked" });
+    await db.update(agents).set({ status: agentStatus }).where(eq(agents.id, fixture.agentId));
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.escalated).toBe(1);
+    expect(result.reviewParticipantRequeued).toBe(0);
+    expect(result.issueIds).toEqual([fixture.issueId]);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, fixture.agentId))).toEqual([{ id: fixture.runId }]);
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, fixture.agentId))).toEqual([{ id: fixture.wakeupRequestId }]);
+    expect((await selectRecoveryIssueById(fixture.issueId))?.status).toBe("blocked");
+    const recoveryActions = await selectRecoveryActionsForIssue(fixture.issueId);
+    expect(recoveryActions).toHaveLength(1);
+    expect(recoveryActions[0]).toMatchObject({ status: "active", cause: "execution_review_participant_recovery" });
+    const comments = await db.select({ body: issueComments.body }).from(issueComments)
+      .where(eq(issueComments.issueId, fixture.issueId));
+    expect(comments.map(comment => comment.body).join("\n")).toContain("finished this review cycle with a blocked result");
+
+    const again = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(again.escalated).toBe(0);
+    expect(again.reviewParticipantRequeued).toBe(0);
+    expect(await selectRecoveryActionsForIssue(fixture.issueId)).toHaveLength(1);
+  });
+
+  it.each([
+    ["a verdict-less done result", { disposition: "done" as const }],
+    ["a blocked result from an earlier review admission", { disposition: "blocked" as const, staleAdmission: true }],
+  ])("keeps the existing reviewer requeue for %s", async (_label, variant) => {
+    const fixture = await seedInReviewParticipantRunFixture();
+    await settleReviewerRunWithNativeResult({ fixture, ...variant });
+    const heartbeat = heartbeatService(db);
+
+    const result = await heartbeat.reconcileStrandedAssignedIssues();
+    expect(result.reviewParticipantRequeued).toBe(1);
+    expect(result.escalated).toBe(0);
+    const retryRun = (await selectRecoveryRunsByAgent(fixture.agentId)).find(row => row.id !== fixture.runId);
+    expect(retryRun).toMatchObject({ retryOfRunId: fixture.runId });
+    expect(retryRun?.contextSnapshot).toMatchObject({ wakeReason: "execution_review_participant_recovery" });
+    if (retryRun) await waitForRunToSettle(heartbeat, retryRun.id);
   });
 
   it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {

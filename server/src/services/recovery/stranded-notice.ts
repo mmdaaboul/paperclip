@@ -271,6 +271,18 @@ export function buildExecutionReviewParticipantRecoveryNoticeSeed(): StrandedRec
   };
 }
 
+export function buildExecutionReviewParticipantBlockedNoticeSeed(): StrandedRecoveryNoticeSeed {
+  return {
+    body:
+      "The review participant finished this review cycle with a blocked result and no review decision. " +
+      "Paperclip does not wake the reviewer again for the same review. Moving it to `blocked` so the board can " +
+      "read the reviewer's blocker, provide what it needs, restore the review stage, or record an intentional " +
+      "manual resolution.",
+    title: "Reviewer reported a blocker",
+    tone: "danger",
+  };
+}
+
 export function buildExecutionReviewParticipantUnavailableNoticeSeed(): StrandedRecoveryNoticeSeed {
   return {
     body:
