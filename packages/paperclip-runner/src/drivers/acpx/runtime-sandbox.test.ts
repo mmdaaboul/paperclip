@@ -199,6 +199,24 @@ describe("ACPX runtime sandbox", () => {
     },
   );
 
+  it("denies Claude's file-writing tools for a protected Reviewer, keeping the Paperclip allow rules", async () => {
+    const fixture = await sandboxFixture("claude");
+    for (const permissionMode of ["approve-all", "approve-paperclip"] as const) {
+      const sandbox = await prepareAcpxRuntimeSandbox({
+        binding: { ...fixture.binding, permissionMode }, agent: "claude", claudeProtectedReviewer: true,
+        tools: [{ name: "get_task_context", operation: "read" }],
+      });
+      await sandbox.initializeOwnedConfiguration?.();
+      const settings = JSON.parse(await readFile(join(sandbox.agentHomeDirectory, "settings.json"), "utf8"));
+      expect(settings.permissions.deny).toEqual(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+      if (permissionMode === "approve-all") expect(settings.permissions).not.toHaveProperty("allow");
+      else expect(settings.permissions.allow).toEqual(expect.any(Array));
+    }
+    const ordinary = await prepareAcpxRuntimeSandbox({ binding: { ...fixture.binding, permissionMode: "approve-all" }, agent: "claude" });
+    await ordinary.initializeOwnedConfiguration?.();
+    expect(JSON.parse(await readFile(join(ordinary.agentHomeDirectory, "settings.json"), "utf8"))).not.toHaveProperty("permissions");
+  });
+
   it("pins Claude's exact model in isolated settings on open and recovery", async () => {
     const fixture = await sandboxFixture("claude");
     for (const model of ["claude-sonnet-5", "custom-claude-model"]) {

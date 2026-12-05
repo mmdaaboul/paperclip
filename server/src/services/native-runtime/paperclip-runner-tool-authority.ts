@@ -25,7 +25,7 @@ import { skillAccessService } from "../skill-access.js";
 import { SKILL_LIBRARY_SCHEMAS, SKILL_LIBRARY_TOOL_DEFINITIONS, SkillLibraryReadCache, executeSkillLibraryTool } from "./native-skill-library-tools.js";
 import { withExternalExecutionAdmission, type ExternalAdmissionTransaction } from "../../modules/external-agents/index.js";
 import { callTaskWorkspaceTool, pendingTaskRepositoryContinuation } from "../task-workspace-tools.js";
-import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment } from "./runner-task-attachments.js";
+import { TaskAttachmentReadCache, TASK_ATTACHMENT_DEFINITIONS, TASK_ATTACHMENT_SCHEMAS, REVIEW_ATTACHMENT_DEFINITIONS, REVIEW_ATTACHMENT_SCHEMAS, listTaskAttachments, readTaskAttachment, reviewAttachmentScope } from "./runner-task-attachments.js";
 import { RUNNER_BRIDGE_READ_OPERATIONS, RUNNER_BRIDGE_SCHEMAS, runnerBridgeDefinitions, readAssignedSkill, executeWorkspaceTool, readWorkspaceUploadFile, settleRunnerBridgeRead, assertRunnerWorkspacePathAllowed } from "./runner-bridge-tools.js";
 import type { NativeRuntimeContextSnapshot } from "../../vendor/paperclip-runner/index.js";
 import { assertCanManageIssueMonitor, eligibleIssueMonitorWait, prepareIssueMonitorUpdate, setTaskMonitorSchema, summarizeIssueMonitor } from "../issue-monitors.js";
@@ -347,6 +347,7 @@ export class PaperclipRunnerToolAuthority {
     if(this.binding.nativeStageReview)return [
       ...(!this.binding.firstPartyOnly && !this.binding.museRuntime ? this.binding.reviewerGitHubTools?.definitions()??[]:[]),
       ...CAPABILITY_SEMANTIC_TOOL_CATALOG.filter(tool=>NATIVE_REVIEW_READ_TOOLS.has(tool.operationId)).map(tool=>({name:tool.operationId,description:tool.description,inputSchema:tool.inputSchema})),
+      ...REVIEW_ATTACHMENT_DEFINITIONS,
       {name:"resolve_stage_review",description:"Record your exact assigned independent stage verdict; the shared cycle budget and selected human approval remain in force.",inputSchema:{type:"object",additionalProperties:false,properties:{id:{type:"string",format:"uuid"},outcome:{type:"string",enum:["approved","changes_requested"]},body:{type:"string",minLength:1,maxLength:12000}},required:["id","outcome","body"]}},
     ];
     if (!this.binding.nativeReview && (this.binding.reviewerRole || this.binding.reviewerGitHubTools)) return [
@@ -597,13 +598,14 @@ export class PaperclipRunnerToolAuthority {
 
   async #assertReviewerBoundary(tool: string): Promise<void> {
     await assertReviewerNativeToolBoundary(this.db, { ...this.binding, tool,
-      nativeReview: !!this.binding.nativeReview, nativeStageReview: !!this.binding.nativeStageReview, nativeReadTool: NATIVE_REVIEW_READ_TOOLS.has(tool),
+      nativeReview: !!this.binding.nativeReview, nativeStageReview: !!this.binding.nativeStageReview,
+      nativeReadTool: NATIVE_REVIEW_READ_TOOLS.has(tool) || (!!this.binding.nativeStageReview && Object.hasOwn(REVIEW_ATTACHMENT_SCHEMAS, tool)),
       closedDiscussionTool: !!this.binding.reviewerGitHubTools?.has(tool),
     });
   }
 
   async #assertToolScope(tool: string): Promise<void> {
-    if(this.binding.nativeStageReview && tool!=="resolve_stage_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool) && !this.binding.reviewerGitHubTools?.has(tool))throw forbidden("A stage Reviewer may only inspect its task and resolve its exact assigned review");
+    if(this.binding.nativeStageReview && tool!=="resolve_stage_review" && !NATIVE_REVIEW_READ_TOOLS.has(tool) && !Object.hasOwn(REVIEW_ATTACHMENT_SCHEMAS, tool) && !this.binding.reviewerGitHubTools?.has(tool))throw forbidden("A stage Reviewer may only inspect its task and resolve its exact assigned review");
     if (this.binding.museRuntime) {
       await this.binding.assertBridgeAuthority?.();
       if (!MUSE_NATIVE_OPERATIONS.has(tool)) throw forbidden("This operation is outside the Muse first-party runtime profile");
@@ -629,6 +631,7 @@ export class PaperclipRunnerToolAuthority {
     if(this.binding.nativeStageReview) {
       await this.#assertToolScope(call.tool);
       if(call.tool==="resolve_stage_review")return this.#resolveStageReview(call.arguments);
+      if(Object.hasOwn(REVIEW_ATTACHMENT_SCHEMAS, call.tool))return this.#readReviewAttachment(call);
     }
     if ((call.tool === "handoff_case" || call.tool === "create_case") && !this.binding.nativeReview) {
       if (this.binding.workMode && this.binding.workMode !== "standard") throw forbidden("Case tools require standard work mode");
@@ -1806,6 +1809,32 @@ export class PaperclipRunnerToolAuthority {
         assigneeAgentId:current.issue.assigneeAgentId,assigneeUserId:current.issue.assigneeUserId}});
     if(!mutation.allowed)throw forbidden("Current delegated GitHub write authority is unavailable");
     return current;
+  }
+
+  /** Exact evidence of the result under review, rechecked around every read. */
+  async #readReviewAttachment(call: { tool: string; arguments: unknown }) {
+    const context=this.binding.nativeStageReview!;
+    const schema=REVIEW_ATTACHMENT_SCHEMAS[call.tool as keyof typeof REVIEW_ATTACHMENT_SCHEMAS];
+    const parsed=schema.safeParse(call.arguments);
+    if(!parsed.success)return { outcome: "failed", code: "runner_attachment_invalid_arguments", message: "Arguments do not match this tool's advertised schema." };
+    const current=async () => {
+      await this.#boundContext({ tool: call.tool });
+      const assignment=await getNativeStageReviewAssignment(this.db,{...this.binding,contextSnapshot:context});
+      if(!assignment)throw forbidden("Review evidence is available only while this exact review is assigned to this run");
+      return reviewAttachmentScope(assignment.sourceRun.id, assignment.result.resultJson);
+    };
+    const reviewScope=await current();
+    const binding={ companyId: this.binding.companyId, issueId: this.binding.issueId, agentId: this.binding.agentId, runId: this.binding.runId, reviewScope };
+    const authorize=async () => {
+      if(JSON.stringify(await current())!==JSON.stringify(reviewScope))throw forbidden("The result under review changed");
+      await this.binding.assertBridgeAuthority?.();
+    };
+    return settleRunnerBridgeRead(async () => {
+      if(call.tool==="read_review_attachment")return readTaskAttachment({ db: this.db, binding, arguments: parsed.data, storage: this.binding.storage, cache: this.#taskAttachmentCache, authorize });
+      const result=await listTaskAttachments(this.db, binding, (parsed.data as { after?: string }).after);
+      await authorize();
+      return result;
+    });
   }
 
   async #resolveStageReview(value:unknown,receiptOnly=false) {

@@ -22,6 +22,21 @@ export function assertReferenceFolderProvider(agent: Pick<typeof agents.$inferSe
   }
 }
 
+/**
+ * A protected Reviewer needs an operating-system read-only boundary around the
+ * candidate. Isolated local Codex enforces it with its read-only permission
+ * profile. Isolated local ACPX Claude runs every tool in the runner's
+ * read-only tool sandbox, which the immutable admission file makes mandatory;
+ * it has no reference folders.
+ */
+export function assertReviewerWorkspaceProvider(agent: Pick<typeof agents.$inferSelect, "adapterType" | "adapterConfig">, driver: string): "codex" | "acpx_claude" {
+  const config = agent.adapterConfig;
+  if (agent.adapterType === "paperclip_runner" && config.provider === "acpx" && config.acpxAgent === "claude"
+    && config.homeMode !== "preconfigured" && driver === "local") return "acpx_claude";
+  assertReferenceFolderProvider(agent, driver);
+  return "codex";
+}
+
 export async function validateReferenceFolderPath(value: string, budget: { entries: number }): Promise<string> {
   try { return validateCodexReferenceDirectory(value, referenceFolderProtectedPaths(), budget); }
   catch (error) { throw unprocessable(error instanceof Error ? error.message : "Reference folder is unavailable"); }

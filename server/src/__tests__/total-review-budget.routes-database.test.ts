@@ -244,15 +244,18 @@ async function stageFixture(existing?: Awaited<ReturnType<typeof seed>>) {
   return {...base,candidate,committed,wake,context,reviewerRun,reviewerApp:await base.agentApp(base.reviewer.id,reviewerRun.id)};
 }
 
-async function qualifyProtectedReview(f:Awaited<ReturnType<typeof stageFixture>>|Awaited<ReturnType<typeof reviewingDraftFixture>>, convertAfterPreparation=false) {
+async function qualifyProtectedReview(f:Awaited<ReturnType<typeof stageFixture>>|Awaited<ReturnType<typeof reviewingDraftFixture>>, convertAfterPreparation=false, provider:"codex"|"claude"="codex") {
   const previousHome=process.env.PAPERCLIP_HOME;
   let child:ReturnType<typeof spawn>|undefined;
   try {
   process.env.PAPERCLIP_HOME=await fs.mkdtemp(path.join(process.env.TMPDIR!,"protected-review-home-"));
   await fs.mkdir((await import("../home-paths.js")).resolvePaperclipInstanceRoot(),{recursive:true,mode:0o700});
   const {agentReviewerPolicies}=await import("@paperclipai/db");
+  // An isolated local ACPX Claude Reviewer is confined by the runner's tool sandbox.
+  if(provider==="claude")await db.update(agents).set({adapterConfig:{provider:"acpx",acpxAgent:"claude",model:"claude-opus-5-5"}}).where(eq(agents.id,f.reviewer.id));
   await db.insert(agentReviewerPolicies).values({companyId:f.company.id,agentId:f.reviewer.id,enabled:true,revision:1,scopes:[{projectId:f.workspace.projectId!,repositoryId:"99",repository:"fixture/repository"}],updatedByUserId:f.userId});
   const [agent]=await db.select().from(agents).where(eq(agents.id,f.reviewer.id));
+  if(provider==="claude")await (await import("../services/reviewer-agent-qualification.js")).assertReviewerAgentSupported(db,agent);
   const identity={companyId:f.company.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,issueId:f.issue.id,projectId:f.workspace.projectId!,workspaceId:f.workspace.id,workspaceDirectory:f.workspace.cwd!,executionDriver:"local" as const};
   await (await import("../services/agent-reference-folder-admission.js")).prepareAgentReferenceFolderAdmission(db,{agent, ...identity});
   const admission=(await (await import("../services/native-runtime/reviewer-workspace-admission.js")).prepareNativeReviewerWorkspaceAdmission(db,identity))!;
@@ -262,11 +265,15 @@ async function qualifyProtectedReview(f:Awaited<ReturnType<typeof stageFixture>>
   const base=(await import("../services/native-runtime/runtime-context.test-fixture.js")).nativeRuntimeContextFixture();
   const context={...base,instructions:{entryPath:"AGENTS.md",bundle:asset}};
   const {parseNativeExecutionInput,canonicalNativeRuntimeContextDigest}=await import("../vendor/paperclip-runner/index.js");context.aggregateDigest=canonicalNativeRuntimeContextDigest(context);
-  const execution=parseNativeExecutionInput({...f.execution,binding:{...f.execution.binding,agentId:f.reviewer.id,runId:f.reviewerRun.id},runtimeContext:context});
+  const claudeProvider=provider==="claude"?(await import("../services/native-runtime/native-execution-input.js")).buildNativeExecutionInput({companyId:f.company.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,issue:await f.read() as never,taskPrompt:"Review the exact candidate",
+    workspace:{id:f.workspace.id,cwd:f.workspace.cwd!,repoUrl:null,repoRef:null,branchName:null},normalizedSessionId:randomUUID(),provider:"acpx",acpxAgent:"claude",model:"claude-opus-5-5",claudeEffort:"high",
+    completionContract:{id:randomUUID(),sha256:"a".repeat(64),schemaVersion:"paperclip.run-result.v1",contract:{revision:"1",objective:"Review",criteria:[{id:"review",requirement:"Review the exact candidate"}]}},runtimeContext:context}):null;
+  const execution=parseNativeExecutionInput({...f.execution,...(claudeProvider?{schema:claudeProvider.schema,provider:claudeProvider.provider,session:{...f.execution.session,driverKind:claudeProvider.session.driverKind},...("homeMode" in claudeProvider?{homeMode:claudeProvider.homeMode}:{})}:{}),
+    binding:{...f.execution.binding,agentId:f.reviewer.id,runId:f.reviewerRun.id},runtimeContext:context});
   await db.update(heartbeatRuns).set({runnerProfileJson:sql`coalesce(${heartbeatRuns.runnerProfileJson},'{}'::jsonb)||${JSON.stringify({nativeExecutionInput:execution})}::jsonb`}).where(eq(heartbeatRuns.id,f.reviewerRun.id));
   child=spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"});await once(child,"spawn");
   const started=await (await import("../services/hot-restart.js")).readProcessStartedAt(child.pid!);const runnerInstanceId=randomUUID();
-  await db.update(heartbeatRuns).set({runnerInstanceId,nativeSessionId:randomUUID(),driverKind:"codex_app_server",processPid:child.pid!,processStartedAt:new Date(started!)}).where(eq(heartbeatRuns.id,f.reviewerRun.id));
+  await db.update(heartbeatRuns).set({runnerInstanceId,nativeSessionId:randomUUID(),driverKind:execution.session.driverKind,processPid:child.pid!,processStartedAt:new Date(started!)}).where(eq(heartbeatRuns.id,f.reviewerRun.id));
   await (await import("../services/native-runtime/reviewer-runtime-admission.js")).recordNativeReviewerProcessAdmission(db,{execution,workspaceAccess:admission.workspaceAccess,runnerInstanceId,process:{pid:child.pid!,processGroupId:null,startedAt:started!}});
   const actor={type:"agent" as const,agentId:f.reviewer.id,runId:f.reviewerRun.id,companyId:f.company.id,source:"agent_jwt" as const,onBehalfOfUserId:f.userId,onBehalfOfMemberships:[{companyId:f.company.id,membershipRole:"owner",status:"active"}]};
   return {admission,execution,actor,close:async()=>{child!.kill("SIGTERM");await once(child!,"exit");if(previousHome===undefined)delete process.env.PAPERCLIP_HOME;else process.env.PAPERCLIP_HOME=previousHome;}};
@@ -2304,6 +2311,63 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       }
       expect((await f.ledger()).admissions).toHaveLength(1);
     } finally {await protectedRun.close();}
+  });
+  it("isolated local Claude stage Reviewer is admitted read-only, reads only the candidate's exact evidence and hands its verdict to the human gate",async()=>{
+    const f=await stageFixture();
+    // Exact evidence: an attachment by the candidate run, listed in its accepted result.
+    const {assets,issueAttachments,nativeRunResults}=await import("@paperclipai/db");
+    const {Readable}=await import("node:stream");
+    const {createHash}=await import("node:crypto");
+    const evidence=async(body:string,originatingRunId:string|null)=>{
+      const bytes=Buffer.from(body);const [asset]=await db.insert(assets).values({companyId:f.company.id,provider:"local_disk",objectKey:`${f.company.id}/${randomUUID()}`,originalFilename:"candidate.txt",contentType:"text/plain",byteSize:bytes.length,sha256:createHash("sha256").update(bytes).digest("hex")}).returning();
+      const [attachment]=await db.insert(issueAttachments).values({companyId:f.company.id,issueId:f.issue.id,assetId:asset!.id,originatingRunId}).returning();
+      return {asset:asset!,attachment:attachment!,bytes};
+    };
+    const listed=await evidence("exact candidate evidence",f.candidate.runId),unlisted=await evidence("unlisted",f.candidate.runId),foreign=await evidence("other run",f.reviewerRun.id);
+    // CAR-91 M2: a Builder may cite its register_deliverable receipt (deliverable:<id>) under any kind label.
+    const delivered=await evidence("delivered candidate evidence",f.candidate.runId),foreignDelivered=await evidence("other run deliverable",f.reviewerRun.id);
+    const proof=(await (await import("../services/native-runtime/native-stage-review.js")).getNativeStageReviewAssignment(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,contextSnapshot:f.context}))!;
+    const resultJson=structuredClone(proof.result.resultJson) as any;resultJson.result={...resultJson.result,artifacts:[{ref:listed.attachment.id,kind:"attachment"},{ref:foreign.attachment.id,kind:"attachment"},{ref:`deliverable:${delivered.attachment.id}`,kind:"attachment"},{ref:`deliverable:${foreignDelivered.attachment.id}`,kind:"deliverable"}]};
+    await db.update(nativeRunResults).set({resultJson}).where(eq(nativeRunResults.id,proof.result.id));
+    const protectedRun=await qualifyProtectedReview(f,false,"claude");
+    try {
+      expect(protectedRun.execution.provider).toMatchObject({kind:"acpx",agent:"claude"});expect(protectedRun.execution.session.driverKind).toBe("acpx_runtime");
+      expect(protectedRun.admission.workspaceAccess.policy).toMatchObject({readOnlyWorkspace:true,referenceDirectories:[]});
+      expect(protectedRun.admission.instructionFile.path).toBe(".paperclip/reviewer-admission.json");
+      const storage={provider:"local_disk",getObject:vi.fn(async(_company:string,key:string)=>({stream:Readable.from([[listed,unlisted,foreign,delivered,foreignDelivered].find(item=>item.asset.objectKey===key)!.bytes])}))};
+      const {PaperclipRunnerToolAuthority}=await import("../services/native-runtime/paperclip-runner-tool-authority.js");
+      const authority=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,storage:storage as never,
+        nativeStageReview:{nativeStageDecisionId:f.context.nativeStageDecisionId,nativeStageAdmissionId:f.context.nativeStageAdmissionId,nativeStageStatusVersion:f.context.nativeStageStatusVersion}});
+      const call=(tool:string,args:unknown={})=>authority.execute({tool,callId:randomUUID(),arguments:args});
+      expect(authority.definitions().map(tool=>tool.name)).toEqual(expect.arrayContaining(["list_review_attachments","read_review_attachment","resolve_stage_review"]));
+      expect(authority.definitions().map(tool=>tool.name)).not.toContain("read_task_attachment");
+      // Only the candidate run's listed file; not an unlisted one, not another run's.
+      expect((await call("list_review_attachments") as any).attachments.map((row:any)=>row.attachmentId).sort()).toEqual([listed.attachment.id,delivered.attachment.id].sort());
+      expect(await call("read_review_attachment",{attachmentId:listed.attachment.id})).toMatchObject({content:"exact candidate evidence",sha256:listed.asset.sha256,contentTrust:"untrusted_attachment"});
+      expect(await call("read_review_attachment",{attachmentId:unlisted.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
+      expect(await call("read_review_attachment",{attachmentId:foreign.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
+      expect(await call("read_review_attachment",{attachmentId:delivered.attachment.id})).toMatchObject({content:"delivered candidate evidence",sha256:delivered.asset.sha256});
+      expect(await call("read_review_attachment",{attachmentId:foreignDelivered.attachment.id})).toMatchObject({outcome:"failed",code:"runner_attachment_not_found"});
+      await expect(call("read_task_attachment",{attachmentId:listed.attachment.id})).rejects.toThrow();
+      expect(await db.select().from(activityLog).where(and(eq(activityLog.companyId,f.company.id),eq(activityLog.action,"review.attachment_read")))).toHaveLength(2);
+      // Independent native verdict, then the separate human final gate.
+      const body={id:randomUUID(),outcome:"approved",body:"Claude Reviewer approved the exact candidate"};
+      await call("resolve_stage_review",body);authority.close();
+      expect(await f.read()).toMatchObject({status:"in_review",assigneeAgentId:null,assigneeUserId:f.userId});
+      expect((await f.ledger()).admissions).toHaveLength(1);
+      // Evidence is unavailable once the exact review is no longer assigned to this run.
+      const later=new PaperclipRunnerToolAuthority(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,storage:storage as never,
+        nativeStageReview:{nativeStageDecisionId:f.context.nativeStageDecisionId,nativeStageAdmissionId:f.context.nativeStageAdmissionId,nativeStageStatusVersion:f.context.nativeStageStatusVersion}});
+      await expect(later.execute({tool:"read_review_attachment",callId:randomUUID(),arguments:{attachmentId:listed.attachment.id}})).rejects.toThrow();later.close();
+    } finally {await protectedRun.close();}
+  });
+  it("refuses a protected Claude Reviewer that also has reference folders or a preconfigured home",async()=>{
+    const {assertReviewerWorkspaceProvider}=await import("../services/agent-reference-folder-paths.js");
+    const claude={adapterType:"paperclip_runner",adapterConfig:{provider:"acpx",acpxAgent:"claude",model:"claude-opus-5-5"}};
+    expect(assertReviewerWorkspaceProvider(claude as never,"local")).toBe("acpx_claude");
+    expect(()=>assertReviewerWorkspaceProvider({...claude,adapterConfig:{...claude.adapterConfig,homeMode:"preconfigured"}} as never,"local")).toThrow("isolated local Codex");
+    expect(()=>assertReviewerWorkspaceProvider(claude as never,"ssh")).toThrow("isolated local Codex");
+    expect(()=>assertReviewerWorkspaceProvider({...claude,adapterConfig:{...claude.adapterConfig,acpxAgent:"gemini"}} as never,"local")).toThrow("isolated local Codex");
   });
   it.each(["responsible_operator","authorizing_operator","responsible_viewer","authorizing_viewer"])("protected stage keeps native delegated mutation ceiling: %s",async mode=>{
     const f=await stageFixture(),protectedRun=await qualifyProtectedReview(f);

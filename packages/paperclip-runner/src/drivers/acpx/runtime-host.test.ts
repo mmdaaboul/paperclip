@@ -570,6 +570,60 @@ describe("ACPX runtime host", () => {
     await host.close({ reason: "read permission verified" });
   });
 
+  it("launches an admitted protected Reviewer's Claude tools only inside the read-only tool sandbox", async () => {
+    const fixture = await hostFixture();
+    const instructions = join(fixture.root, "reviewer-instructions");
+    await mkdir(join(instructions, ".paperclip"), { recursive: true });
+    await writeFile(join(instructions, "AGENTS.md"), "Review the candidate.");
+    await writeFile(join(instructions, ".paperclip", "reviewer-admission.json"), JSON.stringify({ schema: "paperclip.reviewer-admission.v1" }));
+    const digest = "0".repeat(64);
+    const bundle = { schema: NATIVE_RUNTIME_ASSET_SCHEMA, digest, manifestDigest: digest, rootPath: instructions, fileCount: 2, totalBytes: 100 };
+    const snapshot = {
+      prompt: { revision: PAPERCLIP_EXECUTION_PROMPT_REVISION, text: PAPERCLIP_EXECUTION_PROMPT, digest: nativeRuntimePromptDigest() },
+      instructions: { entryPath: "AGENTS.md", bundle },
+      skills: [],
+      mcp: { assignmentSetId: "none", digest, bindingId: null },
+    } satisfies Omit<NativeRuntimeContextSnapshot, "aggregateDigest">;
+    const reviewerContext = { ...snapshot, aggregateDigest: canonicalNativeRuntimeContextDigest(snapshot) };
+    const plan = { schema: "paperclip.claude-tool-sandbox.v1" as const, launcherDirectory: join(fixture.root, "launcher"), args: ["--ro-bind", "/usr", "/usr"] };
+    const prepareClaudeToolSandbox = vi.fn(async () => plan);
+    const launches: { environment: NodeJS.ProcessEnv; settings: Record<string, unknown> }[] = [];
+    const base = fixture.dependencies({
+      openRuntime: async (options) => {
+        launches.push({
+          environment: { ...options.launchEnvironment },
+          settings: JSON.parse(await readFile(join(options.launchEnvironment.CLAUDE_CONFIG_DIR!, "settings.json"), "utf8")),
+        });
+        return runtimePort({ getStatus: async () => ({ models: { currentModelId: "claude-sonnet-5" } }) });
+      },
+    });
+    const dependencies = { ...base, prepareClaudeToolSandbox };
+    const options = { ...fixture.options, agent: "claude" as const, model: "claude-sonnet-5", permissionMode: "approve-all" as const,
+      environment: { PATH: process.env.PATH, PAPERCLIP_CLAUDE_TOOL_SANDBOX: JSON.stringify({ args: ["--bind", "/", "/"] }) } };
+
+    const reviewer = await AcpxRuntimeHost.open({ ...options, runtimeContext: reviewerContext }, dependencies);
+    await reviewer.close({ reason: "reviewer sandbox verified" });
+    expect(prepareClaudeToolSandbox).toHaveBeenCalledTimes(1);
+    const [sandboxInput] = prepareClaudeToolSandbox.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(sandboxInput).toMatchObject({ workspacePath: await realpath(fixture.options.workingDirectory), runtimeContext: reviewerContext });
+    expect(sandboxInput.agentHomeDirectory).toBe(launches[0]!.environment.CLAUDE_CONFIG_DIR);
+    // The runner's own plan replaces a configured value of the same name.
+    expect(JSON.parse(launches[0]!.environment.PAPERCLIP_CLAUDE_TOOL_SANDBOX!)).toEqual(plan);
+    expect((launches[0]!.settings.permissions as { deny: string[] }).deny).toEqual(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
+
+    // An ordinary Claude task neither gets the plan nor a configured imitation.
+    const ordinary = await AcpxRuntimeHost.open(options, dependencies);
+    await ordinary.close({ reason: "ordinary launch verified" });
+    expect(prepareClaudeToolSandbox).toHaveBeenCalledTimes(1);
+    expect(launches[1]!.environment).not.toHaveProperty("PAPERCLIP_CLAUDE_TOOL_SANDBOX");
+    expect(launches[1]!.settings).not.toHaveProperty("permissions");
+
+    // No sandbox, no Reviewer launch.
+    prepareClaudeToolSandbox.mockRejectedValueOnce(new Error("claude_reviewer_tool_sandbox_unavailable"));
+    await expect(AcpxRuntimeHost.open({ ...options, runtimeContext: reviewerContext }, dependencies)).rejects.toThrow("claude_reviewer_tool_sandbox_unavailable");
+    expect(launches).toHaveLength(2);
+  });
+
   it("loads assigned Claude skills before launch and refreshes them when reopening", async () => {
     const fixture = await hostFixture();
     const skillRoot = join(fixture.root, "assigned-source");

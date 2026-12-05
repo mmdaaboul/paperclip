@@ -37,6 +37,7 @@ import {
 import { createSanitizedAcpxSpawnInput } from "./environment.js";
 import { cursorInstructionBinding } from "./cursor-instructions.js";
 import { claudePaperclipPermissionRules } from "./permission-policy.js";
+import { CLAUDE_REVIEWER_DENIED_TOOLS } from "./claude-tool-sandbox.js";
 import type { QualifiedAcpxAgent } from "./qualified-profiles.js";
 import {
   resolveAcpxRuntimeRoot,
@@ -348,6 +349,8 @@ export async function prepareAcpxRuntimeSandbox(input: {
   /** Public operations on the runner-owned Paperclip MCP bridge only. */
   tools?: readonly Readonly<Record<string, unknown>>[];
   providerPolicy?: AcpxProviderRuntimePolicy;
+  /** Isolated Claude launched for an admitted protected stage Reviewer. */
+  claudeProtectedReviewer?: boolean;
 }): Promise<AcpxRuntimeSandbox> {
   if (input.agent === "pi" && (input.providerPolicy === undefined || typeof input.providerPolicy.readOnly !== "boolean")) {
     throw new Error("Pi admission requires an explicit task execution policy");
@@ -440,8 +443,15 @@ export async function prepareAcpxRuntimeSandbox(input: {
         model: input.binding.requestedModel,
         availableModels: [input.binding.requestedModel],
         ...(input.binding.claudeEffort ? { effortLevel: input.binding.claudeEffort } : {}),
-        ...((input.binding.permissionMode === "approve-reads" || input.binding.permissionMode === "approve-paperclip")
-          ? { permissions: { allow: claudePaperclipPermissionRules(input.tools ?? [], input.binding.permissionMode) } }
+        ...((input.binding.permissionMode === "approve-reads" || input.binding.permissionMode === "approve-paperclip" || input.claudeProtectedReviewer)
+          ? { permissions: {
+              ...((input.binding.permissionMode === "approve-reads" || input.binding.permissionMode === "approve-paperclip")
+                ? { allow: claudePaperclipPermissionRules(input.tools ?? [], input.binding.permissionMode) } : {}),
+              // A protected Reviewer's tools run inside the read-only tool
+              // sandbox; denying the file-writing tools keeps their failures
+              // explicit instead of surfacing as filesystem errors.
+              ...(input.claudeProtectedReviewer ? { deny: [...CLAUDE_REVIEWER_DENIED_TOOLS] } : {}),
+            } }
           : {}),
       })}\n`,
     );

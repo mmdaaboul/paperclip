@@ -41,8 +41,13 @@ export async function validateNativeReviewerExecution(db:Db,execution:NativeExec
  // carries it explicitly. Require that actual native contract, not a test-only
  // v7 shape, while retaining protected admission/native-input provenance.
  const isolatedHome = "homeMode" in execution ? execution.homeMode === "isolated" : execution.schema === "paperclip.native-execution-input.v5";
- if(execution.provider.kind!=="codex"||execution.session.driverKind!=="codex_app_server"||!isolatedHome
-  ||!("runtimeContext" in execution)||execution.runtimeContext.instructions.workingCopy)throw forbidden("Reviewer requires isolated local Codex with immutable instructions and no writable working copy");
+ // Isolated local Codex enforces the read-only candidate with its permission
+ // profile; isolated ACPX Claude with the runner's mandatory tool sandbox.
+ const codexReviewer=execution.provider.kind==="codex"&&execution.session.driverKind==="codex_app_server";
+ const claudeReviewer=execution.provider.kind==="acpx"&&execution.provider.agent==="claude"&&execution.session.driverKind==="acpx_runtime"
+  &&admission.workspaceAccess.policy.referenceDirectories.length===0;
+ if((!codexReviewer&&!claudeReviewer)||!isolatedHome
+  ||!("runtimeContext" in execution)||execution.runtimeContext.instructions.workingCopy)throw forbidden("Reviewer requires isolated local Codex or Claude with immutable instructions and no writable working copy");
  const storedExecution=parseNativeExecutionInput(saved.nativeExecutionInput);
  if(!equal(storedExecution,execution))throw forbidden("Reviewer execution differs from the controller-persisted native input");
  const asset=execution.runtimeContext.instructions.bundle,expected=reviewerAdmissionInstruction(admission).content;
@@ -62,7 +67,7 @@ export async function recordNativeReviewerProcessAdmission(db:Db,input:{executio
  const admitted=await validateNativeReviewerExecution(db,input.execution,input.workspaceAccess);
  const [run]=await db.select().from(heartbeatRuns).where(eq(heartbeatRuns.id,admitted.binding.runId));
  if(!run?.nativeSessionId||run.runnerInstanceId!==input.runnerInstanceId||run.processPid!==input.process.pid||run.processGroupId!==input.process.processGroupId
-  ||!run.processStartedAt||run.driverKind!=="codex_app_server")throw forbidden("Persist native controller process ownership before Reviewer qualification");
+  ||!run.processStartedAt||run.driverKind!==input.execution.session.driverKind)throw forbidden("Persist native controller process ownership before Reviewer qualification");
  const started=await readProcessStartedAt(input.process.pid);
  if(!started||new Date(started).toISOString()!==run.processStartedAt.toISOString())throw forbidden("Reviewer process identity changed");
  if(!("runtimeContext" in input.execution))throw forbidden("Reviewer context is unavailable");
