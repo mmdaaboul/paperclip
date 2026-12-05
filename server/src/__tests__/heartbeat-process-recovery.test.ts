@@ -1,4 +1,6 @@
 import { persistHeartbeatRunProcessMetadata } from "../services/heartbeat/run-lifecycle.js";
+import { createReleaseIssueExecution } from "../modules/wake-queue/application/use-cases.js";
+import { createPostgresWakeQueueAdapter } from "../modules/wake-queue/adapters/postgres.js";
 import { BOUNDED_TRANSIENT_HEARTBEAT_RETRY_MAX_ATTEMPTS } from "../services/heartbeat/retries.js";
 import { enableRunFailureReporting } from "./helpers/run-failure-reporting.js";
 import { EMBEDDED_POSTGRES_TEST_TIMEOUT_MS } from "@paperclipai/db";
@@ -10642,6 +10644,57 @@ describeEmbeddedPostgres("heartbeat orphaned process recovery", () => {
     expect(retryRun).toMatchObject({ retryOfRunId: fixture.runId });
     expect(retryRun?.contextSnapshot).toMatchObject({ wakeReason: "execution_review_participant_recovery" });
     if (retryRun) await waitForRunToSettle(heartbeat, retryRun.id);
+  });
+
+  // CAR-91: the reviewer requeue that followed a committed blocked review came
+  // from the release of the finishing run's issue lock, about a second after the
+  // run ended, before any sweep. This drives that release path directly.
+  async function releaseFinishedReviewerRun(fixture: Awaited<ReturnType<typeof seedInReviewParticipantRunFixture>>) {
+    const escalations: Array<{ noticeKind: string; previousStatus: string }> = [];
+    const release = createReleaseIssueExecution({
+      issueLock: createPostgresWakeQueueAdapter(db, {
+        resolveResponsibleUserId: async () => "responsible-user",
+        getRoutineEnv: async () => ({ routineId: null, env: null, responsibleUserId: null }),
+        resolveSessionBeforeForWakeup: async () => null,
+      }),
+      recovery: {
+        escalateStrandedAssignedIssue: async (input) => {
+          escalations.push({ noticeKind: input.noticeKind, previousStatus: input.previousStatus });
+        },
+        escalateStrandedRecoveryIssueInPlace: async () => undefined,
+      },
+    });
+    const result = await release({ companyId: fixture.companyId, runId: fixture.runId, now: new Date() });
+    return { result, escalations };
+  }
+
+  it("blocks a committed blocked review of the current cycle on release instead of queuing the reviewer again", async () => {
+    const fixture = await seedInReviewParticipantRunFixture();
+    await settleReviewerRunWithNativeResult({ fixture, disposition: "blocked" });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, fixture.agentId));
+
+    const { result, escalations } = await releaseFinishedReviewerRun(fixture);
+    expect(result.outcome.kind).toBe("blocked");
+    expect(escalations).toEqual([{ noticeKind: "execution_review_participant_blocked", previousStatus: "in_review" }]);
+    expect(await db.select({ id: heartbeatRuns.id }).from(heartbeatRuns)
+      .where(eq(heartbeatRuns.agentId, fixture.agentId))).toEqual([{ id: fixture.runId }]);
+    expect(await db.select({ id: agentWakeupRequests.id }).from(agentWakeupRequests)
+      .where(eq(agentWakeupRequests.agentId, fixture.agentId))).toEqual([{ id: fixture.wakeupRequestId }]);
+  });
+
+  it.each([
+    ["a verdict-less done result", { disposition: "done" as const }],
+    ["a blocked result from an earlier review admission", { disposition: "blocked" as const, staleAdmission: true }],
+  ])("keeps the release-time reviewer requeue for %s", async (_label, variant) => {
+    const fixture = await seedInReviewParticipantRunFixture();
+    await settleReviewerRunWithNativeResult({ fixture, ...variant });
+    await db.update(agents).set({ status: "idle" }).where(eq(agents.id, fixture.agentId));
+
+    const { result, escalations } = await releaseFinishedReviewerRun(fixture);
+    expect(result.outcome.kind).toBe("queued_review_participant_recovery");
+    expect(escalations).toEqual([]);
+    const retryRun = (await selectRecoveryRunsByAgent(fixture.agentId)).find(row => row.id !== fixture.runId);
+    expect(retryRun).toMatchObject({ retryOfRunId: fixture.runId, status: "queued" });
   });
 
   it("escalates an execution-review participant whose interrupted run has spent its transient retry budget", async () => {

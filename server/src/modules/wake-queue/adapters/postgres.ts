@@ -20,6 +20,7 @@ import { and, asc, eq, inArray, isNull, notInArray, or, sql } from "drizzle-orm"
 import { readReleaseRun, type ReleaseRun } from "./release-run-read.js";
 import { mutateNativeOperationalIssue, type NativeOperationalTransaction } from "../../../services/native-operational-issue-mutation.js";
 import { isGovernancePauseStop } from "../../../services/governance-pause-stop.js";
+import { isCommittedBlockedReviewForCurrentStage } from "../../../services/recovery/committed-blocked-review.js";
 import type { Db } from "@paperclipai/db";
 import { deliveredQueuedCommentIds } from "../../../services/queued-comment-delivery.js";
 import { extractIssueReferenceIdentifiers, isUuidLike } from "@paperclipai/shared";
@@ -659,6 +660,15 @@ function buildTransaction(tx: Db, deps: WakeQueuePostgresAdapterDeps, db: Db, ru
         run.errorCode === "chat_failed_run_retry_not_authorized" ||
         classifyContinuationFailure(run).kind === "non_retryable"
       );
+    },
+
+    async isCommittedBlockedReviewResult({ companyId, issueId, runId, stageId }) {
+      if (companyId !== run.companyId || runId !== run.id) {
+        throw new Error(
+          "wake-queue: review result source does not match the locked execution",
+        );
+      }
+      return isCommittedBlockedReviewForCurrentStage(tx as unknown as Db, { companyId, issueId, runId, stageId });
     },
 
     async queueReviewParticipantRecoveryRun({ companyId, issue, finishingRun, recoveryAgent, sessionBefore, now }) {

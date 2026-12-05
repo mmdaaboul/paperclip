@@ -69,7 +69,6 @@ import {
   ONBOARDING_FIRST_TASK_ORIGIN_KIND,
   PROVIDER_QUOTA_MONITOR_SERVICE_NAME,
   ISSUE_DISPOSITION_REPAIR_RETRY_REASON,
-  issueReviewCycleBudgetSchema,
   requiresExecutionReconciliation,
   type IssueCommentMetadata,
   type IssueCommentPresentation,
@@ -91,7 +90,6 @@ import {
   issueApprovals,
   issueRecoveryActions,
   issueRelations,
-  issueReviewCycleBudgets,
   issueThreadInteractions,
   issues,
   nativeRunFinalizations,
@@ -187,6 +185,7 @@ import {
 import { withRecoveryContext } from "./status-only-context.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { isCommittedBlockedReviewForCurrentStage as isCommittedBlockedReviewForCurrentStageRead } from "./committed-blocked-review.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -4084,61 +4083,18 @@ export function recoveryService(
     return scheduled ? "queued" : "skipped";
   }
 
-  // A reviewer that ended the current review cycle with a committed native
-  // `blocked` result has already answered: it named a blocker instead of a
-  // decision. Waking it again for the same stage repeats that review without
-  // new input (CAR-91), so the board decides the next step instead. The run
-  // must belong to the current stage and the latest review admission.
-  async function isCommittedBlockedReviewForCurrentStage(input: {
+  // A committed blocked review is escalated, not requeued (CAR-91). The
+  // release of the finishing run's issue lock normally does this; the sweep
+  // covers a controller that stopped after finalization but before release.
+  function isCommittedBlockedReviewForCurrentStage(input: {
     issue: RecoveryIssue;
     run: NonNullable<LatestIssueRun>;
     stageId: string | null | undefined;
   }) {
-    if (input.run.status !== "succeeded" || !input.stageId) return false;
-    // The generic latest-run projection omits these fields; read only them.
-    const [run] = await db
-      .select({
-        finalizationPhase: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationPhase'`,
-        finalizationReasonCode: sql<string | null>`${heartbeatRuns.resultJson}->>'finalizationReasonCode'`,
-        disposition: sql<string | null>`${heartbeatRuns.resultJson}->'nativeResult'->>'reportedWorkDisposition'`,
-        stageId: sql<string | null>`${heartbeatRuns.contextSnapshot}->'executionStage'->>'stageId'`,
-        wakeRole: sql<string | null>`${heartbeatRuns.contextSnapshot}->'executionStage'->>'wakeRole'`,
-        admissionId: sql<string | null>`${heartbeatRuns.contextSnapshot}->>'nativeStageAdmissionId'`,
-      })
-      .from(heartbeatRuns)
-      .where(and(
-        eq(heartbeatRuns.companyId, input.issue.companyId),
-        eq(heartbeatRuns.id, input.run.id),
-        eq(heartbeatRuns.status, "succeeded"),
-      ));
-    if (
-      !run ||
-      run.finalizationPhase !== "committed" ||
-      run.finalizationReasonCode !== "native_review_unresolved" ||
-      run.disposition !== "blocked" ||
-      run.stageId !== input.stageId ||
-      run.wakeRole !== "reviewer" ||
-      !run.admissionId
-    ) return false;
-    const [budget] = await db
-      .select({ ledger: issueReviewCycleBudgets.ledger })
-      .from(issueReviewCycleBudgets)
-      .where(and(
-        eq(issueReviewCycleBudgets.companyId, input.issue.companyId),
-        eq(issueReviewCycleBudgets.issueId, input.issue.id),
-      ));
-    const ledger = budget ? issueReviewCycleBudgetSchema.safeParse(budget.ledger) : null;
-    const admission = ledger?.success ? ledger.data.admissions.at(-1) : undefined;
-    if (!admission || run.admissionId !== admission.id) return false;
-    const [finalization] = await db
-      .select({ phase: nativeRunFinalizations.phase })
-      .from(nativeRunFinalizations)
-      .where(and(
-        eq(nativeRunFinalizations.companyId, input.issue.companyId),
-        eq(nativeRunFinalizations.issueId, input.issue.id),
-        eq(nativeRunFinalizations.runId, input.run.id),
-      ));
-    return finalization?.phase === "committed";
+    if (input.run.status !== "succeeded") return Promise.resolve(false);
+    return isCommittedBlockedReviewForCurrentStageRead(db, {
+      companyId: input.issue.companyId, issueId: input.issue.id, runId: input.run.id, stageId: input.stageId,
+    });
   }
 
   async function escalateStrandedAssignedIssue(input: {

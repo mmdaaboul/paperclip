@@ -607,12 +607,23 @@ async function runReleaseRecoveryTail(
         })
       : false;
 
+  const isCommittedBlockedReviewResult =
+    reviewParticipantApplies && run.status === "succeeded"
+      ? await transaction.isCommittedBlockedReviewResult({
+          companyId: run.companyId,
+          issueId: issue.id,
+          runId: run.id,
+          stageId: readNonEmptyString(issue.executionState?.currentStageId),
+        })
+      : false;
+
   const decision = decideReleaseRecovery({
     suppressImmediateRecovery,
     reviewParticipant: {
       applies: reviewParticipantApplies,
       isExecutionReviewParticipantRecoveryRun:
         isExecutionReviewParticipantRecoveryRun(run),
+      isCommittedBlockedReviewResult,
     },
     immediate: {
       applies: immediateApplies,
