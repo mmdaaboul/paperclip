@@ -323,10 +323,6 @@ pub trait CommandExecutor {
         Ok(false)
     }
 
-    fn prepare_next_turn(&mut self) -> Result<(), DurableRunnerError> {
-        Ok(())
-    }
-
     fn execute(&mut self, command: &Command) -> Result<CommandExecution, DurableRunnerError>;
 
     fn observe_recovery_state(&mut self, _state: &DurableState) -> Result<(), DurableRunnerError> {
@@ -2172,11 +2168,12 @@ fn poll_executor_events_after_controller_ack<E: CommandExecutor>(
     if state.acked_source_seq < sent_source_seq {
         return executor.maintain_backpressured_provider();
     }
-    poll_executor_events(state, store, config, executor)?;
-    if state.acked_source_seq >= state.highest_source_seq() {
-        executor.prepare_next_turn()?;
-    }
-    Ok(())
+    // A settled provider generation is not replaced here. That replacement is
+    // synchronous and has no deadline, so a controller drain or suspend that
+    // arrives meanwhile waits behind it and can miss its own deadline. The next
+    // turn.start replaces a generation that already ran a turn, and park
+    // preparation does so under its deadline.
+    poll_executor_events(state, store, config, executor)
 }
 
 fn poll_executor_events_when_control_idle<E: CommandExecutor>(
@@ -5084,7 +5081,7 @@ mod tests {
     }
 
     #[test]
-    fn turn_boundary_preparation_waits_until_the_controller_acks_the_terminal_event() {
+    fn the_idle_loop_never_replaces_the_provider_after_an_acknowledged_terminal() {
         struct BoundaryExecutor {
             events: VecDeque<PolledEvent>,
             calls: Vec<&'static str>,
@@ -5103,10 +5100,6 @@ mod tests {
             }
             fn maintain_backpressured_provider(&mut self) -> Result<(), DurableRunnerError> {
                 self.calls.push("maintain");
-                Ok(())
-            }
-            fn prepare_next_turn(&mut self) -> Result<(), DurableRunnerError> {
-                self.calls.push("prepare");
                 Ok(())
             }
         }
@@ -5171,7 +5164,11 @@ mod tests {
             &Ok(None),
         )
         .unwrap();
-        assert_eq!(executor.calls[4..], ["poll", "prepare"]);
+        assert_eq!(
+            executor.calls[4..],
+            ["poll"],
+            "an acknowledged terminal leaves the provider generation for the next command"
+        );
         fs::remove_dir_all(directory).unwrap();
     }
 
