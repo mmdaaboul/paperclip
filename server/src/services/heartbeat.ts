@@ -501,6 +501,7 @@ import {
 
 import {
   buildConfigurationIncompleteRecoveryNoticeSeed,
+  buildExecutionReviewParticipantBlockedNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
   buildImmediateExecutionPathRecoveryNoticeSeed,
   buildWorkspaceValidationRecoveryNoticeSeed,
@@ -1207,6 +1208,12 @@ export function heartbeatService(
     if (noticeKind === "execution_review_participant") {
       return {
         notice: buildExecutionReviewParticipantRecoveryNoticeSeed(),
+        recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
+      };
+    }
+    if (noticeKind === "execution_review_participant_blocked") {
+      return {
+        notice: buildExecutionReviewParticipantBlockedNoticeSeed(),
         recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_CAUSE,
       };
     }

@@ -24,36 +24,6 @@ impl AcpxCommandExecutor {
             && self.session.as_ref().is_some_and(session_ready)
     }
 
-    pub(super) fn restart_session_after_turn(&mut self) -> Result<(), DurableRunnerError> {
-        self.ensure_persistence_healthy()?;
-        if !self.generation_restartable(AcpxProviderSession::can_restart_after_turn) {
-            return Ok(());
-        }
-        let session = self.session.as_mut().expect("checked ACPX session");
-        if session.settle_park_observation().is_err()
-            || !self.generation_restartable(AcpxProviderSession::can_restart_after_turn)
-        {
-            return Ok(());
-        }
-        let restarted = self
-            .session
-            .as_mut()
-            .expect("checked ACPX session")
-            .restart_after_turn(None);
-        let Err(error) = restarted else {
-            return Ok(());
-        };
-        let state = self
-            .state
-            .as_mut()
-            .expect("ACPX state remains available after a turn-end restart");
-        state.lifecycle = "closed".to_owned();
-        self.context.provider_turn_id = None;
-        self.session = None;
-        self.failed_turn_end_restart = Some(error.to_string());
-        self.save_state()
-    }
-
     pub(super) fn prepare_session_for_park(
         &mut self,
         deadline: Instant,

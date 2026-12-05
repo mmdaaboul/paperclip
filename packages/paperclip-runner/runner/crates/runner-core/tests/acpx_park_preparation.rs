@@ -14,8 +14,8 @@ use paperclip_runner_core::provider_bridge::{authorized_tool_catalog_digest, Aut
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-#[path = "support/acpx_turn_end_restart.rs"]
-mod turn_end_restart;
+#[path = "support/acpx_settled_generation.rs"]
+mod settled_generation;
 
 struct Fixture(PathBuf);
 impl Drop for Fixture {
@@ -270,9 +270,17 @@ fn last_process_start(journal: &[Value]) -> usize {
 
 fn prepared_park(harness: &mut Harness) -> Value {
     harness.complete_turn("first");
-    harness.executor.prepare_next_turn().unwrap();
-    assert!(harness.executor.host_park_ready().unwrap());
-    assert!(!harness.executor.prepare_for_park(park_deadline()).unwrap());
+    // The readiness probe is bounded at 100 ms and a busy host re-sends Park
+    // after a conflict, so probe the way that host does.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !harness.executor.host_park_ready().unwrap() {
+        assert!(
+            Instant::now() < deadline,
+            "the settled generation never became park-ready"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(harness.executor.prepare_for_park(park_deadline()).unwrap());
     harness.fixture.process_starts().last().unwrap()["processStart"].clone()
 }
 

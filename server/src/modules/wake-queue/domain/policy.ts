@@ -213,6 +213,8 @@ export type ReleaseRecoveryReviewParticipantFacts = {
   applies: boolean;
   /** True when the finishing run was itself a review-participant-recovery retry. */
   isExecutionReviewParticipantRecoveryRun: boolean;
+  /** True when the finishing run committed a blocked native result for the current stage and latest review admission. */
+  isCommittedBlockedReviewResult: boolean;
 };
 
 export type ReleaseRecoveryImmediateFacts = {
@@ -241,6 +243,7 @@ export type ReleaseRecoveryBlockedNoticeKind =
   | "workspace_validation"
   | "configuration_incomplete"
   | "execution_review_participant"
+  | "execution_review_participant_blocked"
   | "immediate_execution_path";
 
 export type ReleaseRecoveryDecision =
@@ -390,6 +393,11 @@ export function decideReleaseRecovery(facts: ReleaseRecoveryFacts): ReleaseRecov
     }
     if (shared.isStrandedRecoveryOrigin) {
       return { kind: "blocked_recovery_in_place" };
+    }
+    // The reviewer already answered this review with a blocker; waking it again
+    // for the same stage gives it no new input (CAR-91). The board decides.
+    if (reviewParticipant.isCommittedBlockedReviewResult) {
+      return { kind: "blocked", notice: "execution_review_participant_blocked" };
     }
     const shouldBlock =
       !shared.recoveryAgentInvokable ||

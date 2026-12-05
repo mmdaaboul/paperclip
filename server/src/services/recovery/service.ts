@@ -173,6 +173,7 @@ import {
   sandboxProviderPluginRemedy,
   buildConfigurationIncompleteRecoveryNoticeSeed,
   buildExecutionReviewParticipantRecoveryNoticeSeed,
+  buildExecutionReviewParticipantBlockedNoticeSeed,
   buildExecutionReviewParticipantUnavailableNoticeSeed,
   buildStrandedRecoveryEscalationNotice,
   type StrandedRecoveryNoticeSeed,
@@ -184,6 +185,7 @@ import {
 import { withRecoveryContext } from "./status-only-context.js";
 import { currentRunFailureText } from "../native-runtime/native-exact-resume-failure.js";
 import { isAutomaticRecoverySuppressedByPauseHold } from "./pause-hold-guard.js";
+import { isCommittedBlockedReviewForCurrentStage as isCommittedBlockedReviewForCurrentStageRead } from "./committed-blocked-review.js";
 import {
   collectDispositionRepairSourceState,
   readDispositionRepairDurableWaitingState,
@@ -4081,6 +4083,20 @@ export function recoveryService(
     return scheduled ? "queued" : "skipped";
   }
 
+  // A committed blocked review is escalated, not requeued (CAR-91). The
+  // release of the finishing run's issue lock normally does this; the sweep
+  // covers a controller that stopped after finalization but before release.
+  function isCommittedBlockedReviewForCurrentStage(input: {
+    issue: RecoveryIssue;
+    run: NonNullable<LatestIssueRun>;
+    stageId: string | null | undefined;
+  }) {
+    if (input.run.status !== "succeeded") return Promise.resolve(false);
+    return isCommittedBlockedReviewForCurrentStageRead(db, {
+      companyId: input.issue.companyId, issueId: input.issue.id, runId: input.run.id, stageId: input.stageId,
+    });
+  }
+
   async function escalateStrandedAssignedIssue(input: {
     issue: RecoveryIssue;
     previousStatus: StrandedPreviousStatus;
@@ -5356,6 +5372,29 @@ export function recoveryService(
               participantLatestRun,
               participantAdapterFailureClassification,
             );
+            result.escalated += 1;
+            result.issueIds.push(issue.id);
+          } else {
+            result.skipped += 1;
+          }
+          continue;
+        }
+
+        if (
+          await isCommittedBlockedReviewForCurrentStage({
+            issue,
+            run: participantLatestRun,
+            stageId: pendingExecutionState.currentStageId,
+          })
+        ) {
+          const updated = await escalateStrandedAssignedIssue({
+            issue,
+            previousStatus: "in_review",
+            latestRun: participantLatestRun,
+            notice: buildExecutionReviewParticipantBlockedNoticeSeed(),
+            recoveryCause: EXECUTION_REVIEW_PARTICIPANT_RECOVERY_REASON,
+          });
+          if (updated) {
             result.escalated += 1;
             result.issueIds.push(issue.id);
           } else {

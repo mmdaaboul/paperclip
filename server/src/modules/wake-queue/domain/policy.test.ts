@@ -303,6 +303,7 @@ const baseReleaseRecoveryFacts: ReleaseRecoveryFacts = {
   reviewParticipant: {
     applies: false,
     isExecutionReviewParticipantRecoveryRun: false,
+    isCommittedBlockedReviewResult: false,
   },
   immediate: {
     applies: false,
@@ -454,6 +455,23 @@ describe("decideReleaseRecovery", () => {
         },
       },
       expected: { kind: "blocked", notice: "execution_review_participant" },
+    },
+    {
+      name: "blocked: the finishing reviewer committed a blocked result for the current review (CAR-91)",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: { ...baseReleaseRecoveryFacts.reviewParticipant, applies: true, isCommittedBlockedReviewResult: true },
+      },
+      expected: { kind: "blocked", notice: "execution_review_participant_blocked" },
+    },
+    {
+      name: "released: a committed blocked review still yields to an existing execution path",
+      facts: {
+        ...baseReleaseRecoveryFacts,
+        reviewParticipant: { ...baseReleaseRecoveryFacts.reviewParticipant, applies: true, isCommittedBlockedReviewResult: true },
+        shared: { ...baseReleaseRecoveryFacts.shared, hasExistingExecutionPath: true },
+      },
+      expected: { kind: "released" },
     },
     {
       name: "queue_review_participant_recovery: review-participant recovery applies and no suppression or block condition fires",
