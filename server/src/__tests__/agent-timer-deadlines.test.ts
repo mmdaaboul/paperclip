@@ -359,8 +359,9 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
       { companyId: f.company.id, agentId: f.agent.id, status: "running" },
       { companyId: f.company.id, agentId: f.agent.id, status: "queued" },
     ]).returning();
+    // Blocked is claimable but not timer-actionable (Backlog is parked and cannot be checked out).
     const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Checkout race",
-      status: "backlog", assigneeAgentId: f.agent.id, executionRunId: oldRun.id }).returning();
+      status: "blocked", assigneeAgentId: f.agent.id, executionRunId: oldRun.id }).returning();
     await start(f); await quiet();
     const transaction = db.transaction.bind(db);
     let firstAttemptSettled = false;
@@ -377,7 +378,7 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
       return result;
     });
     try {
-      expect(await issueService(db).checkout(issue.id, f.agent.id, ["backlog"], newRun.id))
+      expect(await issueService(db).checkout(issue.id, f.agent.id, ["blocked"], newRun.id))
         .toMatchObject({ status: "in_progress", executionRunId: newRun.id });
       expect(firstAttemptSettled).toBe(true);
       await vi.waitFor(() => expect(coordinator!.nextWakeAt()).toBe(now.getTime() + 600_000), { timeout: 3000 });
@@ -541,9 +542,10 @@ describe.skipIf(!support.supported)("agent timer owned deadlines", () => {
 
   it("reactivates when checkout assigns the first actionable issue", async () => {
     const f = await fixture({ enabled: true, intervalSec: 600, skipTimerWhenNoActionableWork: true });
-    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Unclaimed", status: "backlog" }).returning();
+    // Backlog is parked and cannot be checked out; the first claimable status is To Do.
+    const [issue] = await db.insert(issues).values({ companyId: f.company.id, title: "Unclaimed", status: "todo" }).returning();
     await start(f); await quiet();
-    await issueService(db).checkout(issue.id, f.agent.id, ["backlog"], null);
+    await issueService(db).checkout(issue.id, f.agent.id, ["todo"], null);
     await vi.waitFor(() => expect(coordinator!.nextWakeAt()).toBe(now.getTime() + 600_000), { timeout: 3000 });
   });
 

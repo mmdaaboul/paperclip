@@ -89,8 +89,12 @@ function registerServiceMocks() {
     heartbeatService: () => mockHeartbeatService,
   }));
 
-  vi.doMock("../services/issues.js", () => ({
+  vi.doMock("../services/issues.js", async () => ({
     issueService: () => mockIssueService,
+    // The route builds its parked-checkout refusal with the real helper.
+    parkedIssueCheckoutConflict: (
+      await vi.importActual<typeof import("../services/issues.js")>("../services/issues.js")
+    ).parkedIssueCheckoutConflict,
   }));
 
   vi.doMock("../services/projects.js", () => ({
@@ -355,6 +359,27 @@ describe("closed isolated workspace issue routes", () => {
     expect(res.body).toEqual({ error: message, diagnostic: { step: "saved_commit", kind: "commit_unavailable" } });
     expect(mockIssueService.addComment).not.toHaveBeenCalled();
     expect(mockIssueService.update).not.toHaveBeenCalled();
+  });
+
+  it("refuses checkout of a parked Backlog issue before reopening its workspace", async () => {
+    mockIssueService.getById.mockResolvedValue({ ...makeIssue(), status: "backlog" });
+
+    const res = await request(createApp())
+      .post(`/api/issues/${issueId}/checkout`)
+      .send({
+        agentId,
+        expectedStatuses: ["todo", "backlog", "blocked", "in_review"],
+      });
+
+    expect(res.status).toBe(409);
+    expect(res.body).toMatchObject({
+      error: "Issue checkout conflict",
+      details: { reason: "issue_parked_in_backlog", status: "backlog", issueId },
+    });
+    expect(
+      mockExecutionWorkspaceService.reopenClosedIsolatedExecutionWorkspaceForIssue,
+    ).not.toHaveBeenCalled();
+    expect(mockIssueService.checkout).not.toHaveBeenCalled();
   });
 
   it("does not reopen the workspace when a checkout fails the run-id gate", async () => {

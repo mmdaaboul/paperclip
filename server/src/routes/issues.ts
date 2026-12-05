@@ -347,6 +347,7 @@ import {
   ISSUE_WAKE_DIAGNOSTICS_LOOKBACK_DAYS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_ACTIVITY_RECORDS,
   ISSUE_WAKE_DIAGNOSTICS_MAX_WAKE_REQUESTS,
+  parkedIssueCheckoutConflict,
   readAcceptedPlanConfirmationTarget,
   type IssuePostCommitAction,
 } from "../services/issues.js";
@@ -17029,6 +17030,9 @@ export function issueRoutes(
           assigneeUserId: null,
         });
       }
+
+      // A parked issue is refused before its closed workspace could be reopened.
+      if (issue.status === "backlog") throw parkedIssueCheckoutConflict(issue);
 
       const closedExecutionWorkspace =
         await getClosedIssueExecutionWorkspace(issue);

@@ -5844,6 +5844,89 @@ describeEmbeddedPostgres("issueService.clearExecutionRunIfTerminal", () => {
     });
   });
 
+  it("refuses checkout of a parked Backlog issue even when the caller lists backlog, and leaves the row untouched", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const staleRunId = randomUUID();
+    const builderRunId = randomUUID();
+
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, agentId);
+    await db.insert(heartbeatRuns).values([
+      { id: staleRunId, companyId, agentId, status: "failed", invocationSource: "manual",
+        finishedAt: new Date("2026-06-10T10:05:00.000Z") },
+      { id: builderRunId, companyId, agentId, status: "running", invocationSource: "manual",
+        startedAt: new Date("2026-06-10T10:07:00.000Z") },
+    ]);
+    // A stale terminal execution pointer proves the refusal happens before any lock cleanup.
+    await db.insert(issues).values({
+      id: issueId,
+      companyId,
+      title: "Parked execution issue",
+      status: "backlog",
+      priority: "medium",
+      assigneeAgentId: agentId,
+      executionRunId: staleRunId,
+      executionAgentNameKey: "codexcoder",
+      executionLockedAt: new Date("2026-06-10T10:00:00.000Z"),
+    });
+    const readRow = () => db
+      .select({
+        status: issues.status,
+        statusVersion: issues.statusVersion,
+        assigneeAgentId: issues.assigneeAgentId,
+        assigneeUserId: issues.assigneeUserId,
+        checkoutRunId: issues.checkoutRunId,
+        executionRunId: issues.executionRunId,
+        startedAt: issues.startedAt,
+        updatedAt: issues.updatedAt,
+      })
+      .from(issues)
+      .where(eq(issues.id, issueId))
+      .then((rows) => rows[0]);
+    const before = await readRow();
+
+    for (const expectedStatuses of [["todo", "backlog", "blocked", "in_review"], ["todo", "backlog", "blocked"], ["backlog"]]) {
+      await expect(svc.checkout(issueId, agentId, expectedStatuses, builderRunId))
+        .rejects.toMatchObject({
+          status: 409,
+          message: "Issue checkout conflict",
+          details: { reason: "issue_parked_in_backlog", status: "backlog", issueId },
+        });
+    }
+    await expect(svc.checkout(issueId, agentId, ["todo", "backlog"], null))
+      .rejects.toMatchObject({ status: 409, details: { reason: "issue_parked_in_backlog" } });
+
+    expect(await readRow()).toEqual(before);
+  });
+
+  it("allows the normal checkout once a parked issue is released to To Do", async () => {
+    const companyId = randomUUID();
+    const agentId = randomUUID();
+    const issueId = randomUUID();
+    const builderRunId = randomUUID();
+
+    await seedIssueCompany(db, companyId);
+    await seedCodexCoder(db, companyId, agentId);
+    await db.insert(heartbeatRuns).values({ id: builderRunId, companyId, agentId, status: "running",
+      invocationSource: "manual", startedAt: new Date("2026-06-10T10:07:00.000Z") });
+    await db.insert(issues).values({ id: issueId, companyId, title: "Released execution issue",
+      status: "backlog", priority: "medium", assigneeAgentId: agentId });
+
+    await expect(svc.checkout(issueId, agentId, ["todo", "backlog", "blocked", "in_review"], builderRunId))
+      .rejects.toMatchObject({ status: 409, details: { reason: "issue_parked_in_backlog" } });
+    await db.update(issues).set({ status: "todo" }).where(eq(issues.id, issueId));
+
+    const checkedOut = await svc.checkout(issueId, agentId, ["todo", "backlog", "blocked", "in_review"], builderRunId);
+    expect(checkedOut).toMatchObject({
+      status: "in_progress",
+      assigneeAgentId: agentId,
+      checkoutRunId: builderRunId,
+      executionRunId: builderRunId,
+    });
+  });
+
   it("checkout adoption of a stale checkoutRunId preserves the issue's assigneeUserId", async () => {
     // Regression for PR #2482 checkout-adoption review finding: any adoption
     // helper that re-locks an existing in_progress issue (e.g. when the prior

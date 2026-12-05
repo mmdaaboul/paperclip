@@ -6856,6 +6856,32 @@ async function lockIssueForCommentMutation(tx: DbTransaction, commentId: string)
   return Boolean(issue);
 }
 
+/**
+ * Backlog is parked work. Only an authorized release (Backlog to To Do) makes it
+ * claimable, so checkout refuses a Backlog issue whatever statuses the caller lists.
+ */
+export const PARKED_CHECKOUT_REASON = "issue_parked_in_backlog";
+
+export function parkedIssueCheckoutConflict(issue: {
+  id: string;
+  status: string;
+  assigneeAgentId?: string | null;
+  checkoutRunId?: string | null;
+  executionRunId?: string | null;
+}) {
+  // Same message as every other checkout conflict, so callers that treat a
+  // conflict as "not checked out" keep doing so; the reason names the status.
+  return conflict("Issue checkout conflict", {
+    reason: PARKED_CHECKOUT_REASON,
+    detail: "The issue is parked in Backlog. Release it to To Do before checkout.",
+    issueId: issue.id,
+    status: issue.status,
+    assigneeAgentId: issue.assigneeAgentId ?? null,
+    checkoutRunId: issue.checkoutRunId ?? null,
+    executionRunId: issue.executionRunId ?? null,
+  });
+}
+
 export function issueService(db: Db) {
   const instanceSettings = instanceSettingsService(db);
   const treeControlSvc = issueTreeControlService(db);
@@ -12316,11 +12342,21 @@ export function issueService(db: Db) {
       checkoutRunId: string | null,
     ) => {
       const issueCompany = await db
-        .select({ companyId: issues.companyId })
+        .select({
+          companyId: issues.companyId,
+          status: issues.status,
+          assigneeAgentId: issues.assigneeAgentId,
+          checkoutRunId: issues.checkoutRunId,
+          executionRunId: issues.executionRunId,
+        })
         .from(issues)
         .where(eq(issues.id, id))
         .then((rows) => rows[0] ?? null);
       if (!issueCompany) throw notFound("Issue not found");
+      // Refuse before any cleanup so a parked issue's row is left exactly as it is.
+      if (issueCompany.status === "backlog") {
+        throw parkedIssueCheckoutConflict({ id, ...issueCompany });
+      }
       await assertAssignableAgent(db, issueCompany.companyId, agentId, {
         kind: "work",
       });
@@ -12421,6 +12457,8 @@ export function issueService(db: Db) {
             and(
               eq(issues.id, id),
               inArray(issues.status, expectedStatuses),
+              // Atomic parked guard: a concurrent move into Backlog wins.
+              ne(issues.status, "backlog"),
             // Cleanup/checkout cannot steal the selected-human budget hold or
             // the currently configured Reviewer. Recheck atomically at claim.
             or(sql`coalesce(${issues.executionPolicy}->>'totalReviewCycles', '') <> '5'`, and(
@@ -12463,6 +12501,7 @@ export function issueService(db: Db) {
         .then((rows) => rows[0] ?? null);
 
       if (!current) throw notFound("Issue not found");
+      if (current.status === "backlog") throw parkedIssueCheckoutConflict(current);
 
       if (
         current.assigneeAgentId === agentId &&
@@ -12570,6 +12609,7 @@ export function issueService(db: Db) {
                 and(
                   eq(issues.id, id),
                   inArray(issues.status, expectedStatuses),
+                  ne(issues.status, "backlog"),
                   eq(issues.executionRunId, staleExecutionRunId),
                   or(
                     isNull(issues.assigneeAgentId),
