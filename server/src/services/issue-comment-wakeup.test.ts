@@ -47,6 +47,29 @@ describe("shouldWakeAssigneeForIssueComment", () => {
     ).toBe(false);
   });
 
+  it("never wakes the assignee of a parked Backlog issue, including explicit resume", () => {
+    const base = { issueAtCommentStart: {}, reopened: false, currentStatus: "backlog" };
+    expect(shouldWakeAssigneeForIssueComment({ ...base, selfComment: false, resumeRequested: false })).toBe(false);
+    expect(shouldWakeAssigneeForIssueComment({ ...base, selfComment: false, resumeRequested: true })).toBe(false);
+    expect(shouldWakeAssigneeForIssueComment({
+      ...base, selfComment: true, resumeRequested: true, commentCreatedByRunId: "run-prior",
+    })).toBe(false);
+  });
+
+  it("keeps a comment saved in Backlog inert when the release commits before the wake decision", () => {
+    expect(shouldWakeAssigneeForIssueComment({
+      selfComment: false, resumeRequested: false, issueAtCommentStart: {}, reopened: false, currentStatus: "todo", statusWhenCommentSaved: "backlog",
+    })).toBe(false);
+  });
+
+  it("still wakes the assignee of an active issue for another actor's comment", () => {
+    for (const currentStatus of ["todo", "in_progress", "blocked", "in_review"]) {
+      expect(shouldWakeAssigneeForIssueComment({
+        selfComment: false, resumeRequested: false, issueAtCommentStart: {}, reopened: false, currentStatus,
+      })).toBe(true);
+    }
+  });
+
   it("does not wake a closed issue unless the comment reopened it", () => {
     const base = {
       selfComment: false,
