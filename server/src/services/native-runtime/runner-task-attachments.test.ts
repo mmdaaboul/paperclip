@@ -200,6 +200,12 @@ describe("reviewAttachmentScope", () => {
     ])).toEqual({ originatingRunId: RUN, attachmentIds: [A, B, C], assetIds: [ASSET] });
   });
 
+  it("reads a deliverable or content-path reference labelled kind attachment", () => {
+    // CAR-91 M2 attempt 2: {kind:"attachment", ref:"deliverable:<id>"}.
+    expect(scope([{ kind: "attachment", ref: `deliverable:${B}` }, { kind: "attachment", ref: `/api/attachments/${C}/content` }]).attachmentIds)
+      .toEqual([B, C]);
+  });
+
   it("ignores everything that does not name exactly one attachment or asset", () => {
     expect(scope([
       { kind: "work_product", ref: A },

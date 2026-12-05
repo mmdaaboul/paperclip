@@ -88,9 +88,11 @@ export const REVIEW_ATTACHMENT_DEFINITIONS = Object.entries(REVIEW_ATTACHMENT_SC
  */
 function citedAttachmentId(kind: unknown, ref: string): string | null {
   const trimmed = ref.trim();
-  const id = kind === "attachment" ? trimmed
-    : trimmed.startsWith("deliverable:") ? trimmed.slice("deliverable:".length)
-    : /^\/api\/attachments\/([^/?#]+)\/content(?:[?#].*)?$/u.exec(trimmed)?.[1];
+  // A self-describing reference names its attachment whatever kind label the
+  // model chose; only the bare form depends on kind "attachment".
+  const id = trimmed.startsWith("deliverable:") ? trimmed.slice("deliverable:".length)
+    : /^\/api\/attachments\/([^/?#]+)\/content(?:[?#].*)?$/u.exec(trimmed)?.[1]
+      ?? (kind === "attachment" ? trimmed : undefined);
   return id && z.uuid().safeParse(id).success ? id.toLowerCase() : null;
 }
 /** Attachment and asset references recorded in an accepted native result's artifacts. */

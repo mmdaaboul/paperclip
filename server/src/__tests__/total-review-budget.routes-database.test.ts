@@ -2324,10 +2324,10 @@ describe("actual normal PATCH + native postgres-js + native issue service (injec
       return {asset:asset!,attachment:attachment!,bytes};
     };
     const listed=await evidence("exact candidate evidence",f.candidate.runId),unlisted=await evidence("unlisted",f.candidate.runId),foreign=await evidence("other run",f.reviewerRun.id);
-    // CAR-91 M2: a Builder may cite its register_deliverable receipt instead of the bare attachment id.
+    // CAR-91 M2: a Builder may cite its register_deliverable receipt (deliverable:<id>) under any kind label.
     const delivered=await evidence("delivered candidate evidence",f.candidate.runId),foreignDelivered=await evidence("other run deliverable",f.reviewerRun.id);
     const proof=(await (await import("../services/native-runtime/native-stage-review.js")).getNativeStageReviewAssignment(db,{companyId:f.company.id,issueId:f.issue.id,agentId:f.reviewer.id,runId:f.reviewerRun.id,contextSnapshot:f.context}))!;
-    const resultJson=structuredClone(proof.result.resultJson) as any;resultJson.result={...resultJson.result,artifacts:[{ref:listed.attachment.id,kind:"attachment"},{ref:foreign.attachment.id,kind:"attachment"},{ref:`deliverable:${delivered.attachment.id}`,kind:"deliverable"},{ref:`deliverable:${foreignDelivered.attachment.id}`,kind:"deliverable"}]};
+    const resultJson=structuredClone(proof.result.resultJson) as any;resultJson.result={...resultJson.result,artifacts:[{ref:listed.attachment.id,kind:"attachment"},{ref:foreign.attachment.id,kind:"attachment"},{ref:`deliverable:${delivered.attachment.id}`,kind:"attachment"},{ref:`deliverable:${foreignDelivered.attachment.id}`,kind:"deliverable"}]};
     await db.update(nativeRunResults).set({resultJson}).where(eq(nativeRunResults.id,proof.result.id));
     const protectedRun=await qualifyProtectedReview(f,false,"claude");
     try {
